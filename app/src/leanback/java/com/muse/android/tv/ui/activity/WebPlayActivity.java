@@ -4061,7 +4061,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 JSONArray subEps = obj.optJSONArray("subEps");
                 boolean hasSub = subEps != null && subEps.length() > 0;
                 if (lines != null && lines.length() > 0) {
-                    boolean renamed = dedupePushLineNames(lines);
+                    boolean renamed = dedupePushLineNames(lines, curWebUrl());
                     mPushProbeLines = renamed ? obj.toString() : json;
                     mPushLinesWebUrl = curWebUrl();
                     DebugLogStore.add(LogCategory.PLAY, "WebPlay", "push 多线探针 线路=" + lines.length(), false);
@@ -4130,14 +4130,18 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mPushProbeRetry = null;
     }
 
-    /** push v1：线路名去重——重名续号（极速蓝光→极速蓝光2）。改名返回 true（调用方需重新序列化）。 */
-    private static boolean dedupePushLineNames(JSONArray lines) {
+    /** push v1：线路名去重——重名续号（极速蓝光→极速蓝光2）；同线集名去重（奇优类电影页
+     * 同一线探出两个「高清」）：画质/语言集名同名只留一集，同名且同址/同 id 也只留一集，
+     * 保留 cur 集、其次地址为当前页的集、再其次首个。集名各异（麦田/gz360 分集）与
+     * 同名不同址的普通集名不碰，他线同名集保留（多源每线一集）。改动返回 true。 */
+    private static boolean dedupePushLineNames(JSONArray lines, String pageUrl) {
         HashMap<String, Integer> seen = new HashMap<>();
         HashSet<String> used = new HashSet<>();
         boolean changed = false;
         try {
             for (int i = 0; i < lines.length(); i++) {
                 JSONObject line = lines.getJSONObject(i);
+                if (dedupePushEpisodeNames(line, pageUrl)) changed = true;
                 String name = line.optString("name");
                 if (name.isEmpty()) continue;
                 if (used.add(name)) {
@@ -4157,6 +4161,84 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         } catch (Throwable ignored) {
         }
         return changed;
+    }
+
+    private static final Pattern PUSH_QUALITY_EP_NAME = Pattern.compile(
+            "^(高清|超清|标清|蓝光|原画|流畅|极速|普通话|国语|粤语|英语|英文|日语|韩语|泰语|"
+                    + "中字|中文|双语|无字幕|有字幕|1080p?|720p?|480p?|360p?|240p?|4k|2k|hd|fhd|uhd)"
+                    + "(版|源|字幕)?$", Pattern.CASE_INSENSITIVE);
+
+    private static String pushEpNameKey(String name) {
+        return name == null ? "" : name.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
+    }
+
+    private static int pushEpKeepScore(JSONObject ep, String pageUrl) {
+        int score = ep.optInt("cur", 0) == 1 ? 2 : 0;
+        String url = ep.optString("url").split("#")[0];
+        if (!url.isEmpty() && pageUrl != null && url.equals(pageUrl.split("#")[0])) score += 1;
+        return score;
+    }
+
+    /** 同线集名去重，见 dedupePushLineNames 注释。返回是否删了集。 */
+    private static boolean dedupePushEpisodeNames(JSONObject line, String pageUrl) {
+        try {
+            JSONArray eps = line.optJSONArray("episodes");
+            if (eps == null || eps.length() < 2) return false;
+            Map<String, List<Integer>> groups = new LinkedHashMap<>();
+            for (int i = 0; i < eps.length(); i++) {
+                String key = pushEpNameKey(eps.getJSONObject(i).optString("name"));
+                if (key.isEmpty()) continue;
+                List<Integer> g = groups.get(key);
+                if (g == null) {
+                    g = new ArrayList<>();
+                    groups.put(key, g);
+                }
+                g.add(i);
+            }
+            boolean[] drop = new boolean[eps.length()];
+            boolean changed = false;
+            for (Map.Entry<String, List<Integer>> e : groups.entrySet()) {
+                List<Integer> g = e.getValue();
+                if (g.size() < 2) continue;
+                if (PUSH_QUALITY_EP_NAME.matcher(e.getKey()).matches()) {
+                    int keep = g.get(0);
+                    for (int idx : g) {
+                        if (pushEpKeepScore(eps.getJSONObject(idx), pageUrl)
+                                > pushEpKeepScore(eps.getJSONObject(keep), pageUrl)) keep = idx;
+                    }
+                    for (int idx : g) if (idx != keep) { drop[idx] = true; changed = true; }
+                } else {
+                    // 普通集名：只删同名且同址（或同 id+path）的重复拷贝，不同址不碰。
+                    Map<String, Integer> seenAddr = new HashMap<>();
+                    for (int idx : g) {
+                        JSONObject ep = eps.getJSONObject(idx);
+                        String addr = ep.optString("url").split("#")[0];
+                        String idPath = ep.optString("id") + "|" + ep.optString("path");
+                        if (addr.isEmpty() && idPath.equals("|")) continue;
+                        String addrKey = addr + "\n" + idPath;
+                        Integer prev = seenAddr.get(addrKey);
+                        if (prev == null) {
+                            seenAddr.put(addrKey, idx);
+                        } else if (pushEpKeepScore(ep, pageUrl)
+                                > pushEpKeepScore(eps.getJSONObject(prev), pageUrl)) {
+                            drop[prev] = true;
+                            seenAddr.put(addrKey, idx);
+                            changed = true;
+                        } else {
+                            drop[idx] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if (!changed) return false;
+            JSONArray kept = new JSONArray();
+            for (int i = 0; i < eps.length(); i++) if (!drop[i]) kept.put(eps.getJSONObject(i));
+            line.put("episodes", kept);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /** push v1：mPushProbeLines 是否够格走多线落地（≥2 条线，或单线 ≥2 集）。 */
@@ -4518,7 +4600,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 if (probePage.equals(mPushPageUrl)) {
                     JSONArray probeLines = pobj.optJSONArray("lines");
                     if (probeLines != null && probeLines.length() > 0) {
-                        dedupePushLineNames(probeLines);
+                        dedupePushLineNames(probeLines, curWebUrl());
                         mPushProbeLines = pobj.toString();
                         mPushLinesWebUrl = curWebUrl();
                         DebugLogStore.add(LogCategory.PLAY, "WebPlay", "push 点推重探 线路=" + probeLines.length(), false);
