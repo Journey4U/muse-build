@@ -25,6 +25,7 @@ import com.muse.android.tv.databinding.FragmentCollectBinding;
 import com.muse.android.tv.model.SiteViewModel;
 import com.muse.android.tv.ui.activity.FolderActivity;
 import com.muse.android.tv.ui.activity.VideoActivity;
+import com.muse.android.tv.ui.activity.WebPlayActivity;
 import com.muse.android.tv.ui.adapter.CollectAdapter;
 import com.muse.android.tv.ui.adapter.SearchAdapter;
 import com.muse.android.tv.ui.base.BaseFragment;
@@ -185,6 +186,8 @@ public class CollectFragment extends BaseFragment implements MenuProvider, Colle
 
     @Override
     public void onItemClick(Vod item) {
+        Site site = item.getSite() != null ? item.getSite() : VodConfig.get().getSite(item.getSiteKey());
+        if (WebPlayActivity.startBrowserAction(requireActivity(), item, item.getSiteKey(), site == null ? "" : site.getClick())) return;
         if (item.isFolder()) FolderActivity.start(requireActivity(), item.getSiteKey(), Result.folder(item));
         else VideoActivity.collect(requireActivity(), item.getSiteKey(), item.getId(), item.getName(), item.getPic());
     }
