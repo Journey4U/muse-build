@@ -383,7 +383,6 @@ public class HomePageFragment extends BaseFragment implements VodPresenter.OnCli
 
     @Override
     public void onItemClick(Vod item) {
-        if (WebPlayActivity.startBrowserAction(requireActivity(), item, getHome().getKey(), getHome().getClick())) return;
         if (item.isAction()) {
             new ViewModelProvider(requireActivity()).get(SiteViewModel.class).action(getHome().getKey(), item.getAction());
         } else if (getHome().isIndex()) CollectActivity.start(requireActivity(), item.getName());
@@ -392,7 +391,7 @@ public class HomePageFragment extends BaseFragment implements VodPresenter.OnCli
 
     @Override
     public boolean onLongClick(Vod item) {
-        if (item.isBrowserAction() || item.isAction()) return false;
+        if (item.isAction()) return false;
         CollectActivity.start(requireActivity(), item.getName());
         return true;
     }

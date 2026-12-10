@@ -17,7 +17,6 @@ import com.github.catvod.utils.Trans;
 import com.google.gson.annotations.SerializedName;
 import com.google.gson.reflect.TypeToken;
 
-import org.json.JSONObject;
 import org.simpleframework.xml.Element;
 import org.simpleframework.xml.ElementList;
 import org.simpleframework.xml.Path;
@@ -26,10 +25,7 @@ import org.simpleframework.xml.Root;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
 import java.util.stream.IntStream;
 
@@ -286,192 +282,6 @@ public class Vod implements Parcelable, Diffable<Vod> {
 
     public boolean isAction() {
         return !getAction().isEmpty();
-    }
-
-    /**
-     * 十九修：工具类源的浏览器动作卡。vod_tag="action" 且 vod_id 是
-     * {"type":"browser","url":…,"title":…,"header":{…}} 时，点击应直接开壳内浏览器，
-     * 不进详情/播放器（游戏页等非视频页进 Exo 必然失败）。壳内 WebSpider 发的同格式
-     * browser 卡（小说/图片/降级卡，无 vod_tag）一并认——普通视频 vod_id 不会长这样。
-     * vod_tag 是别的值（folder 等）时不认，原路径优先。
-     */
-    public boolean isBrowserAction() {
-        return browserActionJson() != null;
-    }
-
-    private JSONObject browserActionJson() {
-        String tag = getTag().trim();
-        if (!tag.isEmpty() && !"action".equalsIgnoreCase(tag)) return null;
-        String id = getId();
-        if (!id.startsWith("{") || !id.endsWith("}")) return null;
-        try {
-            JSONObject json = new JSONObject(id);
-            if (!"browser".equalsIgnoreCase(json.optString("type", "").trim())) return null;
-            return isBrowserUrl(json.optString("url", "").trim()) ? json : null;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    /** 只放行 http/https 且 host 非空；空白/控制字符一律拒（防 javascript:/file: 等混入）。 */
-    private static boolean isBrowserUrl(String url) {
-        if (url.isEmpty() || url.length() > 8192) return false;
-        for (int i = 0; i < url.length(); i++) if (url.charAt(i) <= ' ' || url.charAt(i) == 0x7f) return false;
-        String lower = url.toLowerCase(Locale.ROOT);
-        int scheme = lower.startsWith("https://") ? 8 : lower.startsWith("http://") ? 7 : -1;
-        if (scheme < 0) return false;
-        String rest = url.substring(scheme);
-        int end = rest.length();
-        for (char c : new char[]{'/', '?', '#'}) {
-            int i = rest.indexOf(c);
-            if (i >= 0 && i < end) end = i;
-        }
-        String host = rest.substring(0, end);
-        return !host.isEmpty() && host.indexOf('@') < 0;
-    }
-
-    public String getBrowserUrl() {
-        JSONObject json = browserActionJson();
-        return json == null ? "" : json.optString("url", "").trim();
-    }
-
-    public String getBrowserTitle() {
-        JSONObject json = browserActionJson();
-        String title = json == null ? "" : json.optString("title", "").trim();
-        return title.isEmpty() ? getName() : title;
-    }
-
-    /**
-     * 浏览器卡 header 只透传普通头（UA/Referer/Accept-Language），键名归一化；
-     * Cookie 等任意头不塞进 WebView（登录态走 WebView 自己的 CookieManager）。
-     */
-    public Map<String, String> getBrowserHeaders() {
-        Map<String, String> headers = new HashMap<>();
-        JSONObject json = browserActionJson();
-        JSONObject raw = json == null ? null : json.optJSONObject("header");
-        if (raw == null) return headers;
-        java.util.Iterator<String> keys = raw.keys();
-        while (keys.hasNext()) {
-            String key = keys.next();
-            String name = "User-Agent".equalsIgnoreCase(key) ? "User-Agent"
-                    : "Referer".equalsIgnoreCase(key) ? "Referer"
-                    : "Accept-Language".equalsIgnoreCase(key) ? "Accept-Language" : null;
-            if (name == null || headers.containsKey(name)) continue;
-            String value = raw.optString(key, "").trim();
-            if (value.isEmpty() || value.length() > 2048 || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0) continue;
-            headers.put(name, value);
-        }
-        return headers;
-    }
-
-    /** 二十一修：卡 header 里的 UA 默认不进 WebView（多为 py 抓取用的桌面 UA，会把游戏页
-     *  变成桌面布局，与浏览器模式不一致）；确需指定 UA 的卡在 JSON 顶层声明 "forceUa":true。 */
-    public boolean getBrowserForceUa() {
-        JSONObject json = browserActionJson();
-        if (json == null) return false;
-        Object value = json.opt("forceUa");
-        return Boolean.TRUE.equals(value)
-                || (value instanceof Number && ((Number) value).intValue() != 0)
-                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
-    }
-
-    /** 二十一修：卡声明的 textZoom（默认 100），钳制 50–200 防异常值撑爆布局。 */
-    public int getBrowserTextZoom() {
-        JSONObject json = browserActionJson();
-        int zoom = json == null ? 100 : json.optInt("textZoom", 100);
-        return Math.max(50, Math.min(200, zoom));
-    }
-
-    /** 二十二修：卡声明的方向（"orientation":"landscape"/"portrait"）。默认空=auto，
-     *  跟随设备/系统方向、与浏览器模式一致——不少游戏页自己把画布旋转 90° 做竖屏布局，
-     *  壳子再强制横屏会与站方旋转叠加成倒置、菜单弹层错位点不开。确需锁方向的卡才声明。 */
-    public String getBrowserOrientation() {
-        JSONObject json = browserActionJson();
-        if (json == null) return "";
-        String value = json.optString("orientation", json.optString("screenOrientation", "")).trim().toLowerCase(Locale.ROOT);
-        if (value.contains("landscape")) return "landscape";
-        if (value.contains("portrait")) return "portrait";
-        return "";
-    }
-
-    /** 二十二修：动作卡默认不跑广告清扫（CLEAN_JS）——py 明确声明的浏览器页按站方原样
-     *  显示，清扫的覆盖层规则会把游戏菜单弹层当广告层藏掉（四格菜单点不开）。
-     *  确需清扫的卡声明 "clean":true。普通浏览器/网页源清扫不变。 */
-    public boolean getBrowserClean() {
-        JSONObject json = browserActionJson();
-        if (json == null) return false;
-        Object value = json.opt("clean");
-        return Boolean.TRUE.equals(value)
-                || (value instanceof Number && ((Number) value).intValue() != 0)
-                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
-    }
-
-/** 二十三修：卡声明的视口（"viewport"）。默认 0=设备视口（device-width，与手机端/
-     *  浏览器模式一致）——电视浏览器默认强制 width=1920 布局视口 + initial-scale 缩小，
-     *  站方按设备像素（screen.width/height）定尺寸的游戏容器会被同比例缩到左上小块、
-     *  大片黑边（Liu 电视实机截图）。动作卡是 py 明确声明的页面，默认按站方原样显示，
-     *  不套电视浏览器视口。确需电视视口的卡声明 "viewport":"tv"（或 true）返回 -1；
-     *  声明数字（如 1280，钳制 320–2560）则按该布局宽度注入。 */
-    public int getBrowserViewport() {
-        JSONObject json = browserActionJson();
-        if (json == null) return 0;
-        Object value = json.opt("viewport");
-        if (value instanceof Number) {
-            int w = ((Number) value).intValue();
-            return w <= 0 ? 0 : Math.max(320, Math.min(2560, w));
-        }
-        if (Boolean.TRUE.equals(value)) return -1;
-        if (value instanceof String) {
-            String s = ((String) value).trim().toLowerCase(Locale.ROOT);
-            if (s.equals("tv") || s.equals("true")) return -1;
-            try {
-                int w = Integer.parseInt(s);
-                return w <= 0 ? 0 : Math.max(320, Math.min(2560, w));
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        return 0;
-    }
-
-/** 二十四修：电视端动作卡是否用桌面 UA（默认否）。二十三修默认桌面 UA 虽拿到正向
-     *  画布，但站方随之去掉虚拟操控按钮，与手机端布局差别过大（Liu 电视实机：没有
-     *  操控按钮）。电视默认改回与手机端一致的移动 UA + 手机布局（见
-     *  getBrowserPhoneLayout，电视端把竖屏手机布局旋转成正向全屏，虚拟按钮/手柄都在）。
-     *  确需桌面布局的卡声明 "desktopUa":true 或 "ua":"desktop"；"forceUa":true
-     *  优先于本项（header UA 原样保留）。手机端不用此项。 */
-    public boolean getBrowserDesktopUa() {
-        JSONObject json = browserActionJson();
-        if (json == null) return false;
-        String ua = json.optString("ua", "").trim().toLowerCase(Locale.ROOT);
-        if (ua.equals("desktop")) return true;
-        if (ua.equals("mobile")) return false;
-        Object value = json.opt("desktopUa");
-        return Boolean.TRUE.equals(value)
-                || (value instanceof Number && ((Number) value).intValue() != 0)
-                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
-    }
-
-    /** 二十四修：电视端动作卡是否按手机布局显示（默认是，仅 py 明确声明的
-     *  vod_tag="action" 卡或声明 gamepad 的卡）。手机布局 = 移动 UA + 设备视口，
-     *  页面按竖屏手机排版（虚拟操控按钮在）；电视端把 WebView 以竖屏尺寸排版后
-     *  旋转 -90° 铺满横屏——画布正向全屏、方向键在左、动作键在右，与手机端同一
-     *  套布局，只是转正到电视上。壳内无 vod_tag 的 browser 卡（小说/图片/降级卡）
-     *  默认不套，避免阅读页被旋转。卡声明 "layout":"phone"（或 mobile/portrait）
-     *  强制手机布局；"layout":"tv"（或 landscape/desktop/normal）、桌面 UA 或
-     *  "orientation":"landscape" 则按电视横屏原样显示。手机端不用此项。 */
-    public boolean getBrowserPhoneLayout() {
-        JSONObject json = browserActionJson();
-        if (json == null) return false;
-        String layout = json.optString("layout", "").trim().toLowerCase(Locale.ROOT);
-        if (layout.equals("phone") || layout.equals("mobile") || layout.equals("portrait")) return true;
-        if (layout.equals("tv") || layout.equals("landscape") || layout.equals("desktop") || layout.equals("normal")) return false;
-        if (getBrowserDesktopUa()) return false;
-        if ("landscape".equals(getBrowserOrientation())) return false;
-        if ("action".equalsIgnoreCase(getTag().trim())) return true;
-        Object value = json.opt("gamepad");
-        return Boolean.TRUE.equals(value)
-                || (value instanceof Number && ((Number) value).intValue() != 0)
-                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
     }
 
     public void checkPic(String pic) {

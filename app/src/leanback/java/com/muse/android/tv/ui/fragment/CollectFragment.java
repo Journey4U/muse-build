@@ -15,15 +15,12 @@ import androidx.viewbinding.ViewBinding;
 
 import com.muse.android.tv.Product;
 import com.muse.android.tv.R;
-import com.muse.android.tv.api.config.VodConfig;
 import com.muse.android.tv.bean.Collect;
 import com.muse.android.tv.bean.Result;
-import com.muse.android.tv.bean.Site;
 import com.muse.android.tv.bean.Vod;
 import com.muse.android.tv.databinding.FragmentTypeBinding;
 import com.muse.android.tv.model.SiteViewModel;
 import com.muse.android.tv.ui.activity.VideoActivity;
-import com.muse.android.tv.ui.activity.WebPlayActivity;
 import com.muse.android.tv.ui.activity.VodActivity;
 import com.muse.android.tv.ui.base.BaseFragment;
 import com.muse.android.tv.ui.custom.CustomRowPresenter;
@@ -120,11 +117,6 @@ public class CollectFragment extends BaseFragment implements CustomScroller.Call
 
     @Override
     public void onItemClick(Vod item) {
-        Site site = item.getSite() != null ? item.getSite() : VodConfig.get().getSite(item.getSiteKey());
-        if (WebPlayActivity.startBrowserAction(requireActivity(), item, item.getSiteKey(), site == null ? "" : site.getClick())) {
-            requireActivity().setResult(Activity.RESULT_OK);
-            return;
-        }
         requireActivity().setResult(Activity.RESULT_OK);
         if (item.isFolder()) VodActivity.start(requireActivity(), item.getSiteKey(), Result.folder(item));
         else VideoActivity.collect(requireActivity(), item.getSiteKey(), item.getId(), item.getName(), item.getPic());
