@@ -1873,6 +1873,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     private long mCleanErrLogAt;
     private int mPosition;
     private boolean mBarsVisible = true;
+    // 十七修：用户按菜单键主动收起顶栏后记住，点页面/页完/弹窗关闭都不自动唤回，只菜单键/返回键唤回。
+    private boolean mBarsUserHidden = false;
 
     /** 一条线路：名 + 该线路的集列表（名/标识），页内切线路时整组换。 */
     private static class WebFlag {
@@ -2064,6 +2066,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             if (mWebHidden) return true;
             // 1.8.38：按下时就让 WebView 拿到焦点，点击落在已聚焦的网页上，输入框才能稳定进入编辑状态
             // （1.8.37 等抬起后 200 ms 才放开焦点，点击常落在无焦点的 WebView 上，要点好几次才弹键盘）。
+            // 十七修：鼠标点过页面后焦点就留在网页，不再 350 ms 后被顶栏「返回」抢走（见 maybeShowIme）。
             if (event.getAction() == MotionEvent.ACTION_DOWN) grabWebFocus();
             if (event.getAction() == MotionEvent.ACTION_UP) {
                 showBars();
@@ -2081,11 +2084,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mBinding.web.setOnGenericMotionListener((view, event) -> mWebHidden);
         mBinding.web.setOnKeyListener((view, keyCode, event) -> {
             if (mWebHidden && keyCode != KeyEvent.KEYCODE_BACK) return true;
-            // 1.8.38：菜单键 = 收键盘并把焦点交回顶栏「返回」（在输入框里方向键只移光标出不去，靠它回顶栏）；按下和抬起都吃掉。
-            if (keyCode == KeyEvent.KEYCODE_MENU) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN) releaseWebFocus(true);
-                return true;
-            }
+            // 十七修：菜单键开关顶栏在 dispatchKeyEvent 统一处理（焦点在顶栏时 WebView 收不到键，
+            // 只挂在 WebView 上只能关不能开）；这里不再处理，避免双重切换。
             // 1.8.37：WebView 拿着焦点但不在输入框（键盘已收、点过空白处）时，方向键交回顶栏「返回」并吃掉此键，
             // 免得遥控器被网页吃住；在输入框里方向键照常移光标。返回键不在此处理（走原逻辑）。
             if (isDpadKey(keyCode) && !mBinding.web.onCheckIsTextEditor()) {
@@ -2118,8 +2118,11 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         if (!web.hasFocus()) web.requestFocus();
     }
 
-    /** 1.8.37：焦点在网页输入框 → 放开 WebView 焦点并弹键盘（失败 150 ms 后再试一次）；否则收键盘、恢复不可聚焦。
-     *  1.8.38：首次判断不是输入框时 150 ms 后再复查一次（页面 focus 可能晚到），仍不是才交回「返回」。 */
+    /** 1.8.37：焦点在网页输入框 → 放开 WebView 焦点并弹键盘（失败 150 ms 后再试一次）。
+     *  十七修：不在输入框只收键盘，焦点留在网页、WebView 保持可聚焦。旧逻辑点任何非输入元素
+     *  350 ms 后都把焦点抢回顶栏「返回」并设 WebView 不可聚焦，下一次鼠标点击又从无焦点状态
+     *  开始（按下才临时取焦，焦点在手势中途切换），搜索框之外的元素很难选中。遥控器要回顶栏
+     *  走方向键/菜单键（见 dispatchKeyEvent 与 WebView 按键监听），不靠自动抢焦。 */
     private void maybeShowIme(boolean retry) {
         if (mBinding == null || mBinding.web == null || isFinishing()) return;
         WebView web = mBinding.web;
@@ -2130,8 +2133,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 web.postDelayed(mImeCheck, 150);
                 return;
             }
-            if (web.hasFocus()) releaseWebFocus(true);
-            else hideIme();
+            hideIme();
             return;
         }
         web.setFocusable(true);
@@ -2149,7 +2151,12 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     private void releaseWebFocus(boolean toBack) {
         if (mBinding == null || mBinding.web == null) return;
         hideIme();
-        if (toBack && mBinding.back != null) mBinding.back.requestFocus();
+        if (toBack) {
+            // 十七修：顶栏被菜单键收起时「返回」在 GONE 容器里取不到焦，先唤回顶栏再交焦。
+            mBarsUserHidden = false;
+            showBars();
+            if (mBinding.back != null) mBinding.back.requestFocus();
+        }
         mBinding.web.setFocusableInTouchMode(false);
         mBinding.web.setFocusable(false);
     }
@@ -2160,12 +2167,52 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         if (imm != null) imm.hideSoftInputFromWindow(mBinding.web.getWindowToken(), 0);
     }
 
-    /** 只留顶栏：常驻不自动隐藏（像浏览器一样）；全屏播放时顶栏由全屏视图接管隐藏。 */
+    /** 只留顶栏：常驻不自动隐藏（像浏览器一样）；全屏播放时顶栏由全屏视图接管隐藏。
+     *  十七修：用户按菜单键主动收起后，点页面/页完/弹窗关闭的 showBars 一律不唤回。 */
     private void showBars() {
         if (mCustomView != null) return;
+        if (mBarsUserHidden) {
+            mBarsVisible = false;
+            mBinding.topBar.setVisibility(View.GONE);
+            applyBarOffset();
+            return;
+        }
         mBarsVisible = true;
         mBinding.topBar.setVisibility(View.VISIBLE);
         mBinding.topBar.post(this::applyBarOffset);
+    }
+
+    /** 十七修：菜单键收起顶栏，页面回到全屏高度，焦点交给网页（鼠标/触摸继续点页面元素）；
+     *  正在输入时不收键盘，搜索打字不被打断。 */
+    private void hideBars() {
+        mBarsUserHidden = true;
+        mBarsVisible = false;
+        mBinding.topBar.setVisibility(View.GONE);
+        applyBarOffset();
+        grabWebFocus();
+        if (!mBinding.web.onCheckIsTextEditor()) hideIme();
+    }
+
+    /** 十七修（Liu 定）：菜单键在顶栏与浏览器之间切换控制权，按当前焦点判向，不按顶栏显隐判：
+     *  当前在顶栏（返回/刷新/切源/推送任一）→ 收起顶栏、控制交给浏览器；
+     *  当前在浏览器（鼠标点过页面/输入框）→ 唤回顶栏、控制回顶栏「返回」并收键盘。
+     *  鼠标点页面后顶栏还显着时按菜单键是回顶栏，不会误收起。网页全屏时顶栏归全屏视图接管，不介入。 */
+    private void toggleBars() {
+        if (mBinding == null || mCustomView != null) return;
+        if (mBinding.web.hasFocus()) releaseWebFocus(true);
+        else hideBars();
+    }
+
+    /** 十七修：菜单键在 Activity 层拦截——焦点在顶栏/网页/输入框哪一处都收得到，
+     *  开关范围覆盖工具栏与网页元素；长按重复不连环切换。弹窗（选集/线路）是独立窗口，
+     *  菜单键不进这里，不会误开关背后的顶栏。 */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_MENU && mCustomView == null) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && !mWebHidden) toggleBars();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     /** 顶栏在时把页面整体往下顶出顶栏的高度，视频排在顶栏下方不被遮；栏收起则回到全屏。 */
@@ -6341,7 +6388,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     @Override
     protected void onBackInvoked() {
         if (mCustomView != null) mChromeClient.onHideCustomView();
-        else if (!mBarsVisible) showBars();
+        else if (!mBarsVisible) { mBarsUserHidden = false; showBars(); } // 十七修：返回键唤回菜单键收起的顶栏
         else if (mBinding.web.canGoBack()) mBinding.web.goBack();
         else finish();
     }
