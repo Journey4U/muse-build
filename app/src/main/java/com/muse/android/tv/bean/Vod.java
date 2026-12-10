@@ -17,6 +17,7 @@ import com.github.catvod.utils.Trans;
 import com.google.gson.annotations.SerializedName;
 import com.google.gson.reflect.TypeToken;
 
+import org.json.JSONObject;
 import org.simpleframework.xml.Element;
 import org.simpleframework.xml.ElementList;
 import org.simpleframework.xml.Path;
@@ -25,7 +26,10 @@ import org.simpleframework.xml.Root;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.stream.IntStream;
 
@@ -282,6 +286,124 @@ public class Vod implements Parcelable, Diffable<Vod> {
 
     public boolean isAction() {
         return !getAction().isEmpty();
+    }
+
+    /**
+     * 十九修：工具类源的浏览器动作卡。vod_tag="action" 且 vod_id 是
+     * {"type":"browser","url":…,"title":…,"header":{…}} 时，点击应直接开壳内浏览器，
+     * 不进详情/播放器（游戏页等非视频页进 Exo 必然失败）。壳内 WebSpider 发的同格式
+     * browser 卡（小说/图片/降级卡，无 vod_tag）一并认——普通视频 vod_id 不会长这样。
+     * vod_tag 是别的值（folder 等）时不认，原路径优先。
+     */
+    public boolean isBrowserAction() {
+        return browserActionJson() != null;
+    }
+
+    private JSONObject browserActionJson() {
+        String tag = getTag().trim();
+        if (!tag.isEmpty() && !"action".equalsIgnoreCase(tag)) return null;
+        String id = getId();
+        if (!id.startsWith("{") || !id.endsWith("}")) return null;
+        try {
+            JSONObject json = new JSONObject(id);
+            if (!"browser".equalsIgnoreCase(json.optString("type", "").trim())) return null;
+            return isBrowserUrl(json.optString("url", "").trim()) ? json : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 只放行 http/https 且 host 非空；空白/控制字符一律拒（防 javascript:/file: 等混入）。 */
+    private static boolean isBrowserUrl(String url) {
+        if (url.isEmpty() || url.length() > 8192) return false;
+        for (int i = 0; i < url.length(); i++) if (url.charAt(i) <= ' ' || url.charAt(i) == 0x7f) return false;
+        String lower = url.toLowerCase(Locale.ROOT);
+        int scheme = lower.startsWith("https://") ? 8 : lower.startsWith("http://") ? 7 : -1;
+        if (scheme < 0) return false;
+        String rest = url.substring(scheme);
+        int end = rest.length();
+        for (char c : new char[]{'/', '?', '#'}) {
+            int i = rest.indexOf(c);
+            if (i >= 0 && i < end) end = i;
+        }
+        String host = rest.substring(0, end);
+        return !host.isEmpty() && host.indexOf('@') < 0;
+    }
+
+    public String getBrowserUrl() {
+        JSONObject json = browserActionJson();
+        return json == null ? "" : json.optString("url", "").trim();
+    }
+
+    public String getBrowserTitle() {
+        JSONObject json = browserActionJson();
+        String title = json == null ? "" : json.optString("title", "").trim();
+        return title.isEmpty() ? getName() : title;
+    }
+
+    /**
+     * 浏览器卡 header 只透传普通头（UA/Referer/Accept-Language），键名归一化；
+     * Cookie 等任意头不塞进 WebView（登录态走 WebView 自己的 CookieManager）。
+     */
+    public Map<String, String> getBrowserHeaders() {
+        Map<String, String> headers = new HashMap<>();
+        JSONObject json = browserActionJson();
+        JSONObject raw = json == null ? null : json.optJSONObject("header");
+        if (raw == null) return headers;
+        java.util.Iterator<String> keys = raw.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            String name = "User-Agent".equalsIgnoreCase(key) ? "User-Agent"
+                    : "Referer".equalsIgnoreCase(key) ? "Referer"
+                    : "Accept-Language".equalsIgnoreCase(key) ? "Accept-Language" : null;
+            if (name == null || headers.containsKey(name)) continue;
+            String value = raw.optString(key, "").trim();
+            if (value.isEmpty() || value.length() > 2048 || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0) continue;
+            headers.put(name, value);
+        }
+        return headers;
+    }
+
+    /** 二十一修：卡 header 里的 UA 默认不进 WebView（多为 py 抓取用的桌面 UA，会把游戏页
+     *  变成桌面布局，与浏览器模式不一致）；确需指定 UA 的卡在 JSON 顶层声明 "forceUa":true。 */
+    public boolean getBrowserForceUa() {
+        JSONObject json = browserActionJson();
+        if (json == null) return false;
+        Object value = json.opt("forceUa");
+        return Boolean.TRUE.equals(value)
+                || (value instanceof Number && ((Number) value).intValue() != 0)
+                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
+    }
+
+    /** 二十一修：卡声明的 textZoom（默认 100），钳制 50–200 防异常值撑爆布局。 */
+    public int getBrowserTextZoom() {
+        JSONObject json = browserActionJson();
+        int zoom = json == null ? 100 : json.optInt("textZoom", 100);
+        return Math.max(50, Math.min(200, zoom));
+    }
+
+    /** 二十二修：卡声明的方向（"orientation":"landscape"/"portrait"）。默认空=auto，
+     *  跟随设备/系统方向、与浏览器模式一致——不少游戏页自己把画布旋转 90° 做竖屏布局，
+     *  壳子再强制横屏会与站方旋转叠加成倒置、菜单弹层错位点不开。确需锁方向的卡才声明。 */
+    public String getBrowserOrientation() {
+        JSONObject json = browserActionJson();
+        if (json == null) return "";
+        String value = json.optString("orientation", json.optString("screenOrientation", "")).trim().toLowerCase(Locale.ROOT);
+        if (value.contains("landscape")) return "landscape";
+        if (value.contains("portrait")) return "portrait";
+        return "";
+    }
+
+    /** 二十二修：动作卡默认不跑广告清扫（CLEAN_JS）——py 明确声明的浏览器页按站方原样
+     *  显示，清扫的覆盖层规则会把游戏菜单弹层当广告层藏掉（四格菜单点不开）。
+     *  确需清扫的卡声明 "clean":true。普通浏览器/网页源清扫不变。 */
+    public boolean getBrowserClean() {
+        JSONObject json = browserActionJson();
+        if (json == null) return false;
+        Object value = json.opt("clean");
+        return Boolean.TRUE.equals(value)
+                || (value instanceof Number && ((Number) value).intValue() != 0)
+                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
     }
 
     public void checkPic(String pic) {
