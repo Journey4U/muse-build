@@ -1767,8 +1767,6 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     // 十二修 O-38-1：等待代次——复位即递增，旧延时轮询凭代次作废，
     // 切页复位后旧轮询不许在新页自动续推（method-ref/lambda 无法 removeCallbacks）。
     private volatile int mPushPlayWaitGen = 0;
-    // 十三修：等待中已自动刷新过一次（只刷一次，防循环刷新；自刷不取消等待）。
-    private volatile boolean mPushPlayWaitReloaded = false;
     private volatile Map<String, String> mPushSniffedHeaders;
     // 2026-12-04 push rou：本页最近一条清单嗅流（见 notePushManifest / pushPreferManifest）。
     private volatile String mPushManifest = "";
@@ -2514,12 +2512,9 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 // 旧 SPA 标记会让吃瓜子帖在 6 秒窗口内被误剥。
                 mPushIdentitySpa = false;
                 // 十二修 O-38-1：整页导航取消推送等待并复位（旧延时轮询凭代次作废）。
-                // 十三修：等待中自刷同身份页不取消——手动刷新能推正是靠整页重载让播放器重新取流，
-                // 现自动刷一次代替用户多次刷新；身份不同仍取消，不推旧片。
-                if (!(mPushPlayWaiting && mPushPlayWaitReloaded
-                        && pushPageIdentity(url).equals(pushPageIdentity(mPushPlayWaitPage)))) {
-                    cancelPushPlayWaitForPageChange();
-                }
+                // 十四修：删除十三修自动刷新（实机令牌错误、全站毁）；整页导航一律取消等待，
+                // 恢复手动刷新后重新点推。
+                cancelPushPlayWaitForPageChange();
                 // push v1：导航开始，清多线探针状态（海报 mPushPagePic 不清，活过详情→播放页一跳）；记当前页地址。
                 mPushPageUrl = url;
                 mPushProbeLines = "";
@@ -3995,7 +3990,6 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mPushPlayWaiting = false;
         mPushPlayWaitCount = 0;
         mPushPlayWaitPage = "";
-        mPushPlayWaitReloaded = false;
         mPushPlayWaitGen++;
         return was;
     }
@@ -4007,7 +4001,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     }
 
     private boolean pushPlayWaitEligible() {
-        return mPushAdPlaying || hasMainPlayer() || probeLinesUsable() || (mPushPlayWaiting && mPushPlayWaitReloaded);
+        return mPushAdPlaying || hasMainPlayer() || probeLinesUsable();
     }
 
     private boolean pushSniffRefererStale(WebResourceRequest request) {
@@ -4988,7 +4982,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         }
         // push v8：单片模式（无线路表但 120 秒内嗅到过流）也放行。
         // TV push v4 fix 3(b)：单片模式第三条路——探针在同源 iframe 里见过视频流。
-        if (!(mPushPlayWaiting && mPushPlayWaitReloaded) && !probeLinesUsable() && !(hasFreshPushSniff() && hasMainPlayer()) && !hasFreshIframeVideo() && !hasPushMainStream() && !hasProbeTable()) {
+        if (!probeLinesUsable() && !(hasFreshPushSniff() && hasMainPlayer()) && !hasFreshIframeVideo() && !hasPushMainStream() && !hasProbeTable()) {
             // 十二修 O-38-1：新页首探无信号正是死锁触发点——早返前必须复位。
             resetPushPlayWait();
             Notify.show("当前页面未识别到线路/集数");
@@ -5094,13 +5088,6 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                         mPushPlayWaiting = true;
                         // 十二修 O-38-1：恢复等待提示（十二修初版删成静默，死锁时用户无感知）。
                         if (mPushPlayWaitCount == 1) Notify.show("正片流未就绪，等待中…");
-                        // 十三修：触发约 6 秒仍无流，自动整页刷新一次（实机证手动刷新才发正片请求，
-                        // 点当前集/跳广告触发均未让站方取流）；只刷一次，身份守卫防推旧片。
-                        if (mPushPlayWaitCount == 5 && !mPushPlayWaitReloaded && mBinding != null && mBinding.web != null) {
-                            mPushPlayWaitReloaded = true;
-                            Notify.show("正在刷新页面取流…");
-                            try { mBinding.web.reload(); } catch (Throwable ignored) {}
-                        }
                         if (true) { // 十二修审计：每轮触发，当前集/覆盖层点击由 JS 内 30 秒节流，跳过/seek 每轮可达
                         try { mBinding.web.evaluateJavascript(PUSH_TRIGGER_JS, null); } catch (Throwable ignored) {}
                     }
