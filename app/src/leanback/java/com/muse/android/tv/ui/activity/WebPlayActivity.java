@@ -1886,6 +1886,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     // 自动启用并交焦，不改 py 也能玩。普通视频/主页浏览器会话手柄事件原样透传，不受影响。
     private boolean mBrowserActionSession = false;
     private boolean mGamepadDeclared = false;
+    private int mBrowserTextZoom = 100;
     private boolean mGamepadActive = false;
     /** 摇杆/帽子轴当前按住的方向键（合成键盘码），松手/切回顶栏/暂停时逐个抬起，防粘键。 */
     private final HashSet<Integer> mGameAxisKeys = new HashSet<>();
@@ -1926,9 +1927,12 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                     || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
         } catch (Exception ignored) {
         }
-        start(activity, item.getBrowserTitle(), url, item.getBrowserHeaders(),
+        // 二十一修：同手机——卡 header 桌面 UA 默认剥掉，与浏览器模式同 UA；forceUa 才保留。
+        Map<String, String> headers = new HashMap<>(item.getBrowserHeaders());
+        if (!item.getBrowserForceUa()) headers.keySet().removeIf(k -> "User-Agent".equalsIgnoreCase(k));
+        start(activity, item.getBrowserTitle(), url, headers,
                 new ArrayList<>(), new ArrayList<>(), 0, key, "", click, new ArrayList<>(),
-                host == null ? "" : host, false, true, gamepad);
+                host == null ? "" : host, false, true, gamepad, item.getBrowserTextZoom());
         return true;
     }
 
@@ -1953,19 +1957,15 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             if (!TextUtils.isEmpty(url)) host = Uri.parse(url).getHost();
         } catch (Exception ignored) {
         }
-        start(activity, title, url, null, null, null, 0, key, "", click, null, host == null ? "" : host, true);
+        start(activity, title, url, null, null, null, 0, key, "", click, null, host == null ? "" : host, true, false, false, 100);
     }
 
     /** v61：带跳转页 host 的重载——主页是发布站/跳转页时，把其 host 传进来放行该页上的人工点按跳转。 */
     public static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost) {
-        start(activity, title, url, header, names, ids, position, key, flag, click, flags, jumpHost, false, false, false);
+        start(activity, title, url, header, names, ids, position, key, flag, click, flags, jumpHost, false, false, false, 100);
     }
 
-    private static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost, boolean homeEntry) {
-        start(activity, title, url, header, names, ids, position, key, flag, click, flags, jumpHost, homeEntry, false, false);
-    }
-
-    private static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost, boolean homeEntry, boolean browserAction, boolean gamepad) {
+    private static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost, boolean homeEntry, boolean browserAction, boolean gamepad, int textZoom) {
         Intent intent = new Intent(activity, WebPlayActivity.class);
         // v91：切源进新浏览器时，先关掉已在栈里的旧浏览器页（只留一个 webview 在跑；否则换 20 条站源就攒 20 个 webview，内存先爆）。
         // standard 模式 + CLEAR_TOP = 旧实例 finish（onDestroy 里 web.destroy()）再建新实例；正常流程（已按返回关掉旧页）下是空操作。
@@ -1984,6 +1984,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         intent.putExtra("homeEntry", homeEntry);
         intent.putExtra("browserAction", browserAction);
         intent.putExtra("gamepad", gamepad);
+        intent.putExtra("textZoom", textZoom);
         activity.startActivity(intent);
     }
 
@@ -2076,9 +2077,14 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         // 二十修：浏览器动作卡会话标记 + 游戏卡声明。声明 gamepad 的卡进页自动把控制交给
         // 浏览器（焦点框离开顶栏即提示），防息屏；没声明的卡照旧落顶栏，首个手柄事件再交焦。
         mBrowserActionSession = intent.getBooleanExtra("browserAction", false);
+        mBrowserTextZoom = Math.max(50, Math.min(200, intent.getIntExtra("textZoom", 100)));
         mGamepadDeclared = mBrowserActionSession && intent.getBooleanExtra("gamepad", false);
+        // 二十一修：动作卡进页即全屏（电视本横屏）、无工具栏遮挡，loadPage 前定尺寸防 resize。
+        if (mBrowserActionSession) enterBrowserActionFullscreen();
         if (mGamepadDeclared) {
             enableGamepadMode();
+            mBinding.web.post(this::grabWebFocus);
+        } else if (mBrowserActionSession) {
             mBinding.web.post(this::grabWebFocus);
         } else {
             // 电视版：进页先把焦点落在顶栏返回键上，遥控器不用先找焦点；WebView 不抢焦点（布局里 focusable=false）。
@@ -2148,7 +2154,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             // 1.8.37：WebView 拿着焦点但不在输入框（键盘已收、点过空白处）时，方向键交回顶栏「返回」并吃掉此键，
             // 免得遥控器被网页吃住；在输入框里方向键照常移光标。返回键不在此处理（走原逻辑）。
             // 二十修：游戏模式方向键归游戏（dispatchKeyEvent 已映射 WASD），这里绝不回顶栏。
-            if (isDpadKey(keyCode) && !mGamepadActive && !mBinding.web.onCheckIsTextEditor()) {
+            if (isDpadKey(keyCode) && !mGamepadActive && !mBrowserActionSession && !mBinding.web.onCheckIsTextEditor()) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN) releaseWebFocus(true);
                 return true;
             }
@@ -2238,8 +2244,18 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     /** 只留顶栏：常驻不自动隐藏（像浏览器一样）；全屏播放时顶栏由全屏视图接管隐藏。
      *  十八修：菜单键不再收栏（收栏改 WebView 高度触发重页 resize 死机，见 mMenuToggleBusy 注），
      *  顶栏常驻，菜单键只切控制权，焦点框即当前控制方提示。 */
+    /** 二十一修：动作卡全屏——沉浸 + 顶栏永不显示（全覆盖无遮挡），返回键退出。 */
+    private void enterBrowserActionFullscreen() {
+        mBarsVisible = false;
+        mBinding.topBar.setVisibility(View.GONE);
+        mBinding.pushPlay.setVisibility(View.GONE);
+        // 电视 session 标记在 initWebView 之后才读，textZoom 在此（loadPage 前）补设。
+        mBinding.web.getSettings().setTextZoom(mBrowserTextZoom);
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+    }
+
     private void showBars() {
-        if (mCustomView != null) return;
+        if (mCustomView != null || mBrowserActionSession) return;
         if (mBarsVisible && mBinding.topBar.getVisibility() == View.VISIBLE) return;
         mBarsVisible = true;
         mBinding.topBar.setVisibility(View.VISIBLE);
@@ -2279,7 +2295,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_MENU && mCustomView == null) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && !mWebHidden) toggleBars();
+            // 二十一修：动作卡全屏无工具栏，菜单键不切到隐藏顶栏，控制始终在浏览器。
+            if (!mBrowserActionSession && event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && !mWebHidden) toggleBars();
             return true;
         }
         // 二十修：手柄游戏模式。只在浏览器动作卡会话启用（声明 gamepad 或首个手柄事件），
@@ -2454,7 +2471,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     private void applyBarOffset() {
         if (mBinding == null) return;
         if (!(mBinding.web.getLayoutParams() instanceof FrameLayout.LayoutParams lp)) return;
-        int target = mBarsVisible ? mBinding.topBar.getHeight() : 0;
+        int target = mBarsVisible && !mBrowserActionSession ? mBinding.topBar.getHeight() : 0;
         if (lp.topMargin != target) {
             lp.topMargin = target;
             mBinding.web.setLayoutParams(lp);
@@ -2488,6 +2505,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         setting.setBuiltInZoomControls(true);
         setting.setDisplayZoomControls(false);
         setting.setUseWideViewPort(true);
+        if (mBrowserActionSession) setting.setTextZoom(mBrowserTextZoom);
         setting.setLoadWithOverviewMode(true);
         setting.setMediaPlaybackRequiresUserGesture(false);
         setting.setSupportMultipleWindows(true);
@@ -3093,8 +3111,13 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 if (mCustomView == null) return;
                 mBinding.fullscreen.removeView(mCustomView);
                 mBinding.fullscreen.setVisibility(View.GONE);
-                getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
-                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                if (mBrowserActionSession) {
+                    enterBrowserActionFullscreen();
+                    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+                } else {
+                    getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+                    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                }
                 if (mCustomCallback != null) mCustomCallback.onCustomViewHidden();
                 mCustomView = null;
                 mCustomCallback = null;
@@ -4441,7 +4464,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     }
 
     private void probePageInfo() {
-        if (mBinding.web == null) return;
+        if (mBrowserActionSession || mBinding.web == null) return;
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
             mBinding.web.post(this::probePageInfo);
             return;
@@ -4570,6 +4593,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
 
     private void schedulePushProbeRetry() {
         cancelPushProbeRetry();
+        if (mBrowserActionSession) return;
         // 十一修：停条件看钮是否真能亮，不只看表可用——表可用但亮钮条件不齐（非 MacCMS/
         // 非通用线表、无主片流/嗅流）时此前补跑停、钮永不亮，只能刷新。
         if (pushButtonShouldShow() && System.currentTimeMillis() - mPushIdentityChangedAt > 6000) return;
@@ -5095,6 +5119,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
 
     /** 十一修：亮钮判定单列（updatePushButton 与补跑停条件共用同一口径，修法与手机同）。 */
     private boolean pushButtonShouldShow() {
+        if (mBrowserActionSession) return false;
         return (isMacCmsPlayPage(mPushPageUrl) && probeLinesUsable()) || (hasFreshPushSniff() && hasMainPlayer())
                 || hasFreshIframeVideo() || hasPushMainStream() || hasSubEps()
                 // push v12：探针认出线路/选集表且本页有主播放器时也亮钮（gaze 非 MacCMS 地址、枫叶单集 1 线 1 集
@@ -5119,6 +5144,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
 
     /** push v1：顶栏「推送」钮点击——多线探针够格时取当前集直达流（页面 video src 优先，120 秒内嗅探次之），转原生播放器；无流则留在网页。 */
     private void playNative() {
+        if (mBrowserActionSession) return;
         if (mPushPlayWaiting) {
             Notify.show("正片流未就绪，等待中…");
             return;
@@ -6623,6 +6649,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     @Override
     protected void onBackInvoked() {
         if (mCustomView != null) mChromeClient.onHideCustomView();
+        else if (mBrowserActionSession) finish();
         else if (!mBarsVisible) showBars();
         else if (mBinding.web.canGoBack()) mBinding.web.goBack();
         else finish();

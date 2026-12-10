@@ -364,6 +364,24 @@ public class Vod implements Parcelable, Diffable<Vod> {
         return headers;
     }
 
+    /** 二十一修：卡 header 里的 UA 默认不进 WebView（多为 py 抓取用的桌面 UA，会把游戏页
+     *  变成桌面布局，与浏览器模式不一致）；确需指定 UA 的卡在 JSON 顶层声明 "forceUa":true。 */
+    public boolean getBrowserForceUa() {
+        JSONObject json = browserActionJson();
+        if (json == null) return false;
+        Object value = json.opt("forceUa");
+        return Boolean.TRUE.equals(value)
+                || (value instanceof Number && ((Number) value).intValue() != 0)
+                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
+    }
+
+    /** 二十一修：卡声明的 textZoom（默认 100），钳制 50–200 防异常值撑爆布局。 */
+    public int getBrowserTextZoom() {
+        JSONObject json = browserActionJson();
+        int zoom = json == null ? 100 : json.optInt("textZoom", 100);
+        return Math.max(50, Math.min(200, zoom));
+    }
+
     public void checkPic(String pic) {
         if (getPic().isEmpty()) setPic(pic);
     }
