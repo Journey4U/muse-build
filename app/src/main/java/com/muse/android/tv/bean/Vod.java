@@ -406,6 +406,52 @@ public class Vod implements Parcelable, Diffable<Vod> {
                 || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
     }
 
+/** 二十三修：卡声明的视口（"viewport"）。默认 0=设备视口（device-width，与手机端/
+     *  浏览器模式一致）——电视浏览器默认强制 width=1920 布局视口 + initial-scale 缩小，
+     *  站方按设备像素（screen.width/height）定尺寸的游戏容器会被同比例缩到左上小块、
+     *  大片黑边（Liu 电视实机截图）。动作卡是 py 明确声明的页面，默认按站方原样显示，
+     *  不套电视浏览器视口。确需电视视口的卡声明 "viewport":"tv"（或 true）返回 -1；
+     *  声明数字（如 1280，钳制 320–2560）则按该布局宽度注入。 */
+    public int getBrowserViewport() {
+        JSONObject json = browserActionJson();
+        if (json == null) return 0;
+        Object value = json.opt("viewport");
+        if (value instanceof Number) {
+            int w = ((Number) value).intValue();
+            return w <= 0 ? 0 : Math.max(320, Math.min(2560, w));
+        }
+        if (Boolean.TRUE.equals(value)) return -1;
+        if (value instanceof String) {
+            String s = ((String) value).trim().toLowerCase(Locale.ROOT);
+            if (s.equals("tv") || s.equals("true")) return -1;
+            try {
+                int w = Integer.parseInt(s);
+                return w <= 0 ? 0 : Math.max(320, Math.min(2560, w));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return 0;
+    }
+
+/** 二十三修：电视端动作卡是否用桌面 UA（默认是）。游戏页认到移动 UA/触屏会套竖屏
+     *  虚拟手柄布局、把画布旋转 90°——手机竖握是站方设计，电视横屏上就成整页侧转
+     *  （Liu 电视视频：全屏但倒置）。电视有手柄/遥控/鼠标，应拿桌面布局（画布正向
+     *  全屏、键盘/手柄操作）。手机端不用此项（照旧剥 UA 用移动布局，已验收）。
+     *  卡声明 "desktopUa":false 或 "ua":"mobile" 时电视也用移动 UA；"forceUa":true
+     *  优先于本项（header UA 原样保留）。 */
+    public boolean getBrowserDesktopUa() {
+        JSONObject json = browserActionJson();
+        if (json == null) return true;
+        String ua = json.optString("ua", "").trim().toLowerCase(Locale.ROOT);
+        if (ua.equals("mobile")) return false;
+        if (ua.equals("desktop")) return true;
+        Object value = json.opt("desktopUa");
+        if (Boolean.FALSE.equals(value)) return false;
+        if (value instanceof Number && ((Number) value).intValue() == 0) return false;
+        if (value instanceof String && "false".equalsIgnoreCase(((String) value).trim())) return false;
+        return true;
+    }
+
     public void checkPic(String pic) {
         if (getPic().isEmpty()) setPic(pic);
     }

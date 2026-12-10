@@ -1628,7 +1628,10 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     // 内核见到新的 initial-scale 会重置缩放；注入后与页面完成时再查一次是否铺满（ensureFitWidth 兜底）。
     // 规则（Liu）：电视浏览器永远不横向滚动，左右固定、只上下滑。
     private static String viewportJs(View view, float density) {
-        int w = Setting.getWebViewport();
+        return viewportJs(view, density, Setting.getWebViewport());
+    }
+
+    private static String viewportJs(View view, float density, int w) {
         String content = String.valueOf(w);
         int vw = view == null ? 0 : view.getWidth();
         if (vw > 0 && density > 0) {
@@ -1643,6 +1646,9 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
 
     /** 1.8.17：没铺满就按比例缩到铺满，并把横向位置归零（只纵向滚动）。已铺满时什么都不做。 */
     private void ensureFitWidth(WebView view) {
+        // 二十三修：动作卡默认设备视口——不做 fit-width 缩放，否则按设备像素定尺寸的
+        // 游戏容器会被 zoomBy 缩小（同 1920 视口注入的左上小块问题）。声明 tv/数字宽才缩放。
+        if (mBrowserActionSession && mBrowserViewport == 0) return;
         if (view == null || isFinishing() || mCustomView != null) return;
         try {
             view.evaluateJavascript(FIT_CHECK_JS, value -> {
@@ -1888,6 +1894,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     private boolean mGamepadDeclared = false;
     private int mBrowserTextZoom = 100;
     private boolean mBrowserClean = false;
+    // 二十三修：动作卡视口声明（0=设备视口默认，-1=电视 1920 视口，正数=指定布局宽）。
+    private int mBrowserViewport = 0;
     private boolean mGamepadActive = false;
     /** 摇杆/帽子轴当前按住的方向键（合成键盘码），松手/切回顶栏/暂停时逐个抬起，防粘键。 */
     private final HashSet<Integer> mGameAxisKeys = new HashSet<>();
@@ -1903,6 +1911,14 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             this.names = names;
             this.ids = ids;
         }
+    }
+
+    // 二十三修：电视动作卡通用桌面 UA（卡没给桌面 UA 时用；只表形态，不认站名）。
+    private static final String DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    private static boolean isMobileUa(String ua) {
+        String s = ua == null ? "" : ua.toLowerCase(Locale.ROOT);
+        return s.contains("mobile") || s.contains("android") || s.contains("iphone") || s.contains("ipad");
     }
 
     /**
@@ -1928,12 +1944,22 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                     || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
         } catch (Exception ignored) {
         }
-        // 二十一修：同手机——卡 header 桌面 UA 默认剥掉，与浏览器模式同 UA；forceUa 才保留。
+        // 二十一修：卡 header UA 默认剥掉；forceUa 原样保留。
+        // 二十三修：电视横屏默认改用桌面 UA（见 Vod.getBrowserDesktopUa）——移动布局的
+        // 虚拟手柄页会把画布旋转 90°，电视上整页侧转；桌面布局画布正向全屏。
+        // header 已是桌面 UA 就保留，是移动 UA/没给就换通用桌面 UA。
         Map<String, String> headers = new HashMap<>(item.getBrowserHeaders());
-        if (!item.getBrowserForceUa()) headers.keySet().removeIf(k -> "User-Agent".equalsIgnoreCase(k));
+        if (!item.getBrowserForceUa()) {
+            if (item.getBrowserDesktopUa()) {
+                String ua = headers.get("User-Agent");
+                if (ua == null || isMobileUa(ua)) headers.put("User-Agent", DESKTOP_UA);
+            } else {
+                headers.keySet().removeIf(k -> "User-Agent".equalsIgnoreCase(k));
+            }
+        }
         start(activity, item.getBrowserTitle(), url, headers,
                 new ArrayList<>(), new ArrayList<>(), 0, key, "", click, new ArrayList<>(),
-                host == null ? "" : host, false, true, gamepad, item.getBrowserTextZoom(), item.getBrowserClean());
+                host == null ? "" : host, false, true, gamepad, item.getBrowserTextZoom(), item.getBrowserClean(), item.getBrowserViewport());
         return true;
     }
 
@@ -1958,15 +1984,15 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             if (!TextUtils.isEmpty(url)) host = Uri.parse(url).getHost();
         } catch (Exception ignored) {
         }
-        start(activity, title, url, null, null, null, 0, key, "", click, null, host == null ? "" : host, true, false, false, 100, false);
+        start(activity, title, url, null, null, null, 0, key, "", click, null, host == null ? "" : host, true, false, false, 100, false, 0);
     }
 
     /** v61：带跳转页 host 的重载——主页是发布站/跳转页时，把其 host 传进来放行该页上的人工点按跳转。 */
     public static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost) {
-        start(activity, title, url, header, names, ids, position, key, flag, click, flags, jumpHost, false, false, false, 100, false);
+        start(activity, title, url, header, names, ids, position, key, flag, click, flags, jumpHost, false, false, false, 100, false, 0);
     }
 
-    private static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost, boolean homeEntry, boolean browserAction, boolean gamepad, int textZoom, boolean clean) {
+    private static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost, boolean homeEntry, boolean browserAction, boolean gamepad, int textZoom, boolean clean, int browserViewport) {
         Intent intent = new Intent(activity, WebPlayActivity.class);
         // v91：切源进新浏览器时，先关掉已在栈里的旧浏览器页（只留一个 webview 在跑；否则换 20 条站源就攒 20 个 webview，内存先爆）。
         // standard 模式 + CLEAR_TOP = 旧实例 finish（onDestroy 里 web.destroy()）再建新实例；正常流程（已按返回关掉旧页）下是空操作。
@@ -1987,6 +2013,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         intent.putExtra("gamepad", gamepad);
         intent.putExtra("textZoom", textZoom);
         intent.putExtra("browserClean", clean);
+        intent.putExtra("browserViewport", browserViewport);
         activity.startActivity(intent);
     }
 
@@ -2081,6 +2108,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mBrowserActionSession = intent.getBooleanExtra("browserAction", false);
         mBrowserTextZoom = Math.max(50, Math.min(200, intent.getIntExtra("textZoom", 100)));
         mBrowserClean = intent.getBooleanExtra("browserClean", false);
+        mBrowserViewport = intent.getIntExtra("browserViewport", 0);
         mGamepadDeclared = mBrowserActionSession && intent.getBooleanExtra("gamepad", false);
         // 二十一修：动作卡进页即全屏（电视本横屏）、无工具栏遮挡，loadPage 前定尺寸防 resize。
         if (mBrowserActionSession) enterBrowserActionFullscreen();
@@ -2873,7 +2901,13 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 // 1080 视口：页面提交时定一次视口宽度（设置值）；onPageFinished 会因子 frame 多次触发，反复注会多次重排、肉眼可见多次缩放。
                 if (!mViewportInjected) {
                     mViewportInjected = true;
-                    view.evaluateJavascript(viewportJs(view, getResources().getDisplayMetrics().density), v -> view.postDelayed(() -> ensureFitWidth(view), 300));
+                    // 二十三修：动作卡默认不注入电视 1920 视口（见 Vod.getBrowserViewport），
+                    // 与手机端/浏览器模式同为设备视口；声明 "viewport":"tv" 才注入设置宽，
+                    // 声明数字宽按该宽注入。普通浏览器会话不变。
+                    if (!mBrowserActionSession || mBrowserViewport != 0) {
+                        int w = mBrowserViewport > 0 ? mBrowserViewport : Setting.getWebViewport();
+                        view.evaluateJavascript(viewportJs(view, getResources().getDisplayMetrics().density, w), v -> view.postDelayed(() -> ensureFitWidth(view), 300));
+                    }
                 }
                 evalCleanJs(view);
             }
