@@ -433,23 +433,45 @@ public class Vod implements Parcelable, Diffable<Vod> {
         return 0;
     }
 
-/** 二十三修：电视端动作卡是否用桌面 UA（默认是）。游戏页认到移动 UA/触屏会套竖屏
-     *  虚拟手柄布局、把画布旋转 90°——手机竖握是站方设计，电视横屏上就成整页侧转
-     *  （Liu 电视视频：全屏但倒置）。电视有手柄/遥控/鼠标，应拿桌面布局（画布正向
-     *  全屏、键盘/手柄操作）。手机端不用此项（照旧剥 UA 用移动布局，已验收）。
-     *  卡声明 "desktopUa":false 或 "ua":"mobile" 时电视也用移动 UA；"forceUa":true
-     *  优先于本项（header UA 原样保留）。 */
+/** 二十四修：电视端动作卡是否用桌面 UA（默认否）。二十三修默认桌面 UA 虽拿到正向
+     *  画布，但站方随之去掉虚拟操控按钮，与手机端布局差别过大（Liu 电视实机：没有
+     *  操控按钮）。电视默认改回与手机端一致的移动 UA + 手机布局（见
+     *  getBrowserPhoneLayout，电视端把竖屏手机布局旋转成正向全屏，虚拟按钮/手柄都在）。
+     *  确需桌面布局的卡声明 "desktopUa":true 或 "ua":"desktop"；"forceUa":true
+     *  优先于本项（header UA 原样保留）。手机端不用此项。 */
     public boolean getBrowserDesktopUa() {
         JSONObject json = browserActionJson();
-        if (json == null) return true;
+        if (json == null) return false;
         String ua = json.optString("ua", "").trim().toLowerCase(Locale.ROOT);
-        if (ua.equals("mobile")) return false;
         if (ua.equals("desktop")) return true;
+        if (ua.equals("mobile")) return false;
         Object value = json.opt("desktopUa");
-        if (Boolean.FALSE.equals(value)) return false;
-        if (value instanceof Number && ((Number) value).intValue() == 0) return false;
-        if (value instanceof String && "false".equalsIgnoreCase(((String) value).trim())) return false;
-        return true;
+        return Boolean.TRUE.equals(value)
+                || (value instanceof Number && ((Number) value).intValue() != 0)
+                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
+    }
+
+    /** 二十四修：电视端动作卡是否按手机布局显示（默认是，仅 py 明确声明的
+     *  vod_tag="action" 卡或声明 gamepad 的卡）。手机布局 = 移动 UA + 设备视口，
+     *  页面按竖屏手机排版（虚拟操控按钮在）；电视端把 WebView 以竖屏尺寸排版后
+     *  旋转 -90° 铺满横屏——画布正向全屏、方向键在左、动作键在右，与手机端同一
+     *  套布局，只是转正到电视上。壳内无 vod_tag 的 browser 卡（小说/图片/降级卡）
+     *  默认不套，避免阅读页被旋转。卡声明 "layout":"phone"（或 mobile/portrait）
+     *  强制手机布局；"layout":"tv"（或 landscape/desktop/normal）、桌面 UA 或
+     *  "orientation":"landscape" 则按电视横屏原样显示。手机端不用此项。 */
+    public boolean getBrowserPhoneLayout() {
+        JSONObject json = browserActionJson();
+        if (json == null) return false;
+        String layout = json.optString("layout", "").trim().toLowerCase(Locale.ROOT);
+        if (layout.equals("phone") || layout.equals("mobile") || layout.equals("portrait")) return true;
+        if (layout.equals("tv") || layout.equals("landscape") || layout.equals("desktop") || layout.equals("normal")) return false;
+        if (getBrowserDesktopUa()) return false;
+        if ("landscape".equals(getBrowserOrientation())) return false;
+        if ("action".equalsIgnoreCase(getTag().trim())) return true;
+        Object value = json.opt("gamepad");
+        return Boolean.TRUE.equals(value)
+                || (value instanceof Number && ((Number) value).intValue() != 0)
+                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
     }
 
     public void checkPic(String pic) {

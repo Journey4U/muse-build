@@ -13,6 +13,7 @@ import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.InputDevice;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -1648,7 +1649,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     private void ensureFitWidth(WebView view) {
         // 二十三修：动作卡默认设备视口——不做 fit-width 缩放，否则按设备像素定尺寸的
         // 游戏容器会被 zoomBy 缩小（同 1920 视口注入的左上小块问题）。声明 tv/数字宽才缩放。
-        if (mBrowserActionSession && mBrowserViewport == 0) return;
+        if (mPhoneLayoutActive || (mBrowserActionSession && mBrowserViewport == 0)) return;
         if (view == null || isFinishing() || mCustomView != null) return;
         try {
             view.evaluateJavascript(FIT_CHECK_JS, value -> {
@@ -1896,6 +1897,11 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     private boolean mBrowserClean = false;
     // 二十三修：动作卡视口声明（0=设备视口默认，-1=电视 1920 视口，正数=指定布局宽）。
     private int mBrowserViewport = 0;
+    // 二十四修：手机布局（见 Vod.getBrowserPhoneLayout）。mBrowserPhoneLayout 是卡声明/
+    // 默认判定，mPhoneLayoutActive 是当前实际生效状态——动作卡进页即生效；普通浏览器
+    // 模式长按菜单键手动切换（短按仍是十八修工具栏/浏览器焦点切换，不回归）。
+    private boolean mBrowserPhoneLayout = false;
+    private boolean mPhoneLayoutActive = false;
     private boolean mGamepadActive = false;
     /** 摇杆/帽子轴当前按住的方向键（合成键盘码），松手/切回顶栏/暂停时逐个抬起，防粘键。 */
     private final HashSet<Integer> mGameAxisKeys = new HashSet<>();
@@ -1945,21 +1951,28 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         } catch (Exception ignored) {
         }
         // 二十一修：卡 header UA 默认剥掉；forceUa 原样保留。
-        // 二十三修：电视横屏默认改用桌面 UA（见 Vod.getBrowserDesktopUa）——移动布局的
-        // 虚拟手柄页会把画布旋转 90°，电视上整页侧转；桌面布局画布正向全屏。
-        // header 已是桌面 UA 就保留，是移动 UA/没给就换通用桌面 UA。
+        // 二十四修：电视默认与手机端一致走移动 UA + 手机布局（二十三修默认桌面 UA 把
+        // 虚拟操控按钮去掉了，与手机端差别过大，Liu 实机）。手机布局下把 UA 换成
+        // 手机形态（去电视型号），站方下发与手机端同一套竖屏布局，电视端再把
+        // WebView 旋转 -90° 转正全屏（见 applyPhoneLayout）。确需桌面布局的卡声明
+        // desktopUa/ua:desktop 才用桌面 UA。
+        boolean phoneLayout = item.getBrowserPhoneLayout();
         Map<String, String> headers = new HashMap<>(item.getBrowserHeaders());
         if (!item.getBrowserForceUa()) {
             if (item.getBrowserDesktopUa()) {
                 String ua = headers.get("User-Agent");
                 if (ua == null || isMobileUa(ua)) headers.put("User-Agent", DESKTOP_UA);
+            } else if (phoneLayout) {
+                String ua = toMobileUa(WebSettings.getDefaultUserAgent(activity));
+                if (TextUtils.isEmpty(ua)) headers.keySet().removeIf(k -> "User-Agent".equalsIgnoreCase(k));
+                else headers.put("User-Agent", ua);
             } else {
                 headers.keySet().removeIf(k -> "User-Agent".equalsIgnoreCase(k));
             }
         }
         start(activity, item.getBrowserTitle(), url, headers,
                 new ArrayList<>(), new ArrayList<>(), 0, key, "", click, new ArrayList<>(),
-                host == null ? "" : host, false, true, gamepad, item.getBrowserTextZoom(), item.getBrowserClean(), item.getBrowserViewport());
+                host == null ? "" : host, false, true, gamepad, item.getBrowserTextZoom(), item.getBrowserClean(), item.getBrowserViewport(), phoneLayout);
         return true;
     }
 
@@ -1984,15 +1997,15 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             if (!TextUtils.isEmpty(url)) host = Uri.parse(url).getHost();
         } catch (Exception ignored) {
         }
-        start(activity, title, url, null, null, null, 0, key, "", click, null, host == null ? "" : host, true, false, false, 100, false, 0);
+        start(activity, title, url, null, null, null, 0, key, "", click, null, host == null ? "" : host, true, false, false, 100, false, 0, false);
     }
 
     /** v61：带跳转页 host 的重载——主页是发布站/跳转页时，把其 host 传进来放行该页上的人工点按跳转。 */
     public static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost) {
-        start(activity, title, url, header, names, ids, position, key, flag, click, flags, jumpHost, false, false, false, 100, false, 0);
+        start(activity, title, url, header, names, ids, position, key, flag, click, flags, jumpHost, false, false, false, 100, false, 0, false);
     }
 
-    private static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost, boolean homeEntry, boolean browserAction, boolean gamepad, int textZoom, boolean clean, int browserViewport) {
+    private static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags, String jumpHost, boolean homeEntry, boolean browserAction, boolean gamepad, int textZoom, boolean clean, int browserViewport, boolean phoneLayout) {
         Intent intent = new Intent(activity, WebPlayActivity.class);
         // v91：切源进新浏览器时，先关掉已在栈里的旧浏览器页（只留一个 webview 在跑；否则换 20 条站源就攒 20 个 webview，内存先爆）。
         // standard 模式 + CLEAR_TOP = 旧实例 finish（onDestroy 里 web.destroy()）再建新实例；正常流程（已按返回关掉旧页）下是空操作。
@@ -2014,6 +2027,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         intent.putExtra("textZoom", textZoom);
         intent.putExtra("browserClean", clean);
         intent.putExtra("browserViewport", browserViewport);
+        intent.putExtra("browserPhoneLayout", phoneLayout);
         activity.startActivity(intent);
     }
 
@@ -2109,8 +2123,12 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mBrowserTextZoom = Math.max(50, Math.min(200, intent.getIntExtra("textZoom", 100)));
         mBrowserClean = intent.getBooleanExtra("browserClean", false);
         mBrowserViewport = intent.getIntExtra("browserViewport", 0);
+        mBrowserPhoneLayout = mBrowserActionSession && intent.getBooleanExtra("browserPhoneLayout", false);
         mGamepadDeclared = mBrowserActionSession && intent.getBooleanExtra("gamepad", false);
         // 二十一修：动作卡进页即全屏（电视本横屏）、无工具栏遮挡，loadPage 前定尺寸防 resize。
+        // 二十四修：手机布局在 loadPage 前定死竖屏尺寸+旋转，页面按手机竖屏排版、
+        // 物理上转正全屏，不触发已加载页 resize。
+        if (mBrowserPhoneLayout) applyPhoneLayout(true);
         if (mBrowserActionSession) enterBrowserActionFullscreen();
         if (mGamepadDeclared) {
             enableGamepadMode();
@@ -2275,6 +2293,62 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     /** 只留顶栏：常驻不自动隐藏（像浏览器一样）；全屏播放时顶栏由全屏视图接管隐藏。
      *  十八修：菜单键不再收栏（收栏改 WebView 高度触发重页 resize 死机，见 mMenuToggleBusy 注），
      *  顶栏常驻，菜单键只切控制权，焦点框即当前控制方提示。 */
+    /**
+     * 二十四修：手机布局开关。开：WebView 以竖屏尺寸（宽=屏高、高=屏宽）居中排版、
+     * 旋转 -90°——页面拿到与手机端相同的竖屏视口（移动 UA + 设备视口，虚拟操控
+     * 按钮都在），物理上转正铺满电视横屏：画布正向、方向键在左、动作键在右。
+     * 关：恢复横屏满屏、旋转 0。动作卡在 loadPage 前调用（尺寸定死不 resize）；
+     * 普通浏览器模式长按菜单键手动切换时调用后重载一次，让站方按新视口重排
+     * （切换是用户主动操作，游戏页轻量；吃瓜系重页不要在普通浏览时乱切）。
+     * 触摸/鼠标坐标由 View 旋转矩阵自动变换，手柄键盘映射不受影响。
+     */
+    private void applyPhoneLayout(boolean on) {
+        mPhoneLayoutActive = on;
+        if (mBinding == null || mBinding.web == null) return;
+        if (!(mBinding.web.getLayoutParams() instanceof FrameLayout.LayoutParams lp)) return;
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int w = Math.max(dm.widthPixels, dm.heightPixels);
+        int h = Math.min(dm.widthPixels, dm.heightPixels);
+        if (on) {
+            lp.width = h;
+            lp.height = w;
+            lp.gravity = Gravity.CENTER;
+            lp.topMargin = 0;
+        } else {
+            lp.width = FrameLayout.LayoutParams.MATCH_PARENT;
+            lp.height = FrameLayout.LayoutParams.MATCH_PARENT;
+            lp.gravity = Gravity.NO_GRAVITY;
+            lp.topMargin = 0;
+        }
+        mBinding.web.setLayoutParams(lp);
+        mBinding.web.setRotation(on ? -90f : 0f);
+    }
+
+    /** 二十四修：手动切换手机布局（动作卡短按菜单键 / 普通浏览器长按菜单键）。
+     *  切换后重载当前页按新视口/UA 口径重排；开时藏顶栏与推送钮、全屏沉浸、
+     *  焦点交浏览器并启用手柄映射，关时恢复顶栏。 */
+    private void togglePhoneLayout() {
+        boolean on = !mPhoneLayoutActive;
+        applyPhoneLayout(on);
+        mViewportInjected = false;
+        if (on) {
+            mBarsVisible = false;
+            mBinding.topBar.setVisibility(View.GONE);
+            mBinding.pushPlay.setVisibility(View.GONE);
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+            enableGamepadMode();
+        } else {
+            releaseGameAxisKeys();
+            if (!mBrowserActionSession) {
+                getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+                showBars();
+            }
+        }
+        if (mBinding.web != null) mBinding.web.post(() -> {
+            if (!isFinishing() && mBinding != null && mBinding.web != null) mBinding.web.reload();
+        });
+    }
+
     /** 二十一修：动作卡全屏——沉浸 + 顶栏永不显示（全覆盖无遮挡），返回键退出。 */
     private void enterBrowserActionFullscreen() {
         mBarsVisible = false;
@@ -2326,13 +2400,24 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_MENU && mCustomView == null) {
-            // 二十一修：动作卡全屏无工具栏，菜单键不切到隐藏顶栏，控制始终在浏览器。
-            if (!mBrowserActionSession && event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && !mWebHidden) toggleBars();
+            // 二十四修：动作卡全屏无工具栏，菜单键改为切换手机布局/电视布局
+            // （此前菜单键被吞、按了没反应，Liu 实机）；普通浏览器模式短按仍是
+            // 十八修工具栏/浏览器焦点切换，长按（repeatCount 到 1 只触发一次）
+            // 切换手机布局——浏览器模式进游戏页同样能转正全屏+虚拟按钮。
+            if (event.getAction() == KeyEvent.ACTION_DOWN && !mWebHidden) {
+                if (mBrowserActionSession) {
+                    if (event.getRepeatCount() == 0) togglePhoneLayout();
+                } else if (event.getRepeatCount() == 1) {
+                    togglePhoneLayout();
+                } else if (event.getRepeatCount() == 0) {
+                    toggleBars();
+                }
+            }
             return true;
         }
         // 二十修：手柄游戏模式。只在浏览器动作卡会话启用（声明 gamepad 或首个手柄事件），
         // 普通视频/主页浏览器会话一律原样透传。菜单键（上）与遥控返回键始终留给壳子退出。
-        if (event != null && mBrowserActionSession && handleGameKey(event)) return true;
+        if (event != null && (mBrowserActionSession || mPhoneLayoutActive) && handleGameKey(event)) return true;
         return super.dispatchKeyEvent(event);
     }
 
@@ -2438,7 +2523,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
      */
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        if (event != null && mBrowserActionSession
+        if (event != null && (mBrowserActionSession || mPhoneLayoutActive)
                 && event.getAction() == MotionEvent.ACTION_MOVE
                 && isGamepadSource(event.getSource())) {
             float x = axisValue(event, MotionEvent.AXIS_X, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_Z);
@@ -2904,7 +2989,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                     // 二十三修：动作卡默认不注入电视 1920 视口（见 Vod.getBrowserViewport），
                     // 与手机端/浏览器模式同为设备视口；声明 "viewport":"tv" 才注入设置宽，
                     // 声明数字宽按该宽注入。普通浏览器会话不变。
-                    if (!mBrowserActionSession || mBrowserViewport != 0) {
+                    if (!mPhoneLayoutActive && (!mBrowserActionSession || mBrowserViewport != 0)) {
                         int w = mBrowserViewport > 0 ? mBrowserViewport : Setting.getWebViewport();
                         view.evaluateJavascript(viewportJs(view, getResources().getDisplayMetrics().density, w), v -> view.postDelayed(() -> ensureFitWidth(view), 300));
                     }
@@ -3351,7 +3436,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     /** v76：跑 CLEAN_JS 前先把跳转状态（真实站落地与否）告诉页面，供假链接/广告墙规则用。 */
     private void evalCleanJs(WebView view) {
         // 二十二修：动作卡默认不跑清扫（同手机），卡声明 clean 才跑。
-        if (mBrowserActionSession && !mBrowserClean) { showWebAfterClean(view); return; }
+        if (mPhoneLayoutActive || (mBrowserActionSession && !mBrowserClean)) { showWebAfterClean(view); return; }
         String flag = "window.__museJumpDone=" + (TextUtils.isEmpty(mJumpHost) ? "true" : "false") + ";";
         // 审计 P2-4：首扫回值为空记限频诊断（脚本异常或页面已切走）；正常回值是 "null" 字符串，不记。
         view.evaluateJavascript(flag + CLICK_MARK_JS + CLEAN_JS, value -> {
@@ -3362,7 +3447,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
 
     /** 黑屏修复 F：首扫前藏页面——保持 VISIBLE，只调近透明并吞输入（替代原 INVISIBLE）。 */
     private void hideWebForClean(WebView view) {
-        if (mBrowserActionSession && !mBrowserClean) { showWebAfterClean(view); return; }
+        if (mPhoneLayoutActive || (mBrowserActionSession && !mBrowserClean)) { showWebAfterClean(view); return; }
         mWebHidden = true;
         view.setAlpha(WEB_HIDE_ALPHA);
     }
@@ -4504,7 +4589,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     }
 
     private void probePageInfo() {
-        if (mBrowserActionSession || mBinding.web == null) return;
+        if (mBrowserActionSession || mPhoneLayoutActive || mBinding.web == null) return;
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
             mBinding.web.post(this::probePageInfo);
             return;
@@ -4633,7 +4718,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
 
     private void schedulePushProbeRetry() {
         cancelPushProbeRetry();
-        if (mBrowserActionSession) return;
+        if (mBrowserActionSession || mPhoneLayoutActive) return;
         // 十一修：停条件看钮是否真能亮，不只看表可用——表可用但亮钮条件不齐（非 MacCMS/
         // 非通用线表、无主片流/嗅流）时此前补跑停、钮永不亮，只能刷新。
         if (pushButtonShouldShow() && System.currentTimeMillis() - mPushIdentityChangedAt > 6000) return;
