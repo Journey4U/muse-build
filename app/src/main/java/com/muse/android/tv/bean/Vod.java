@@ -382,6 +382,30 @@ public class Vod implements Parcelable, Diffable<Vod> {
         return Math.max(50, Math.min(200, zoom));
     }
 
+    /** 二十二修：卡声明的方向（"orientation":"landscape"/"portrait"）。默认空=auto，
+     *  跟随设备/系统方向、与浏览器模式一致——不少游戏页自己把画布旋转 90° 做竖屏布局，
+     *  壳子再强制横屏会与站方旋转叠加成倒置、菜单弹层错位点不开。确需锁方向的卡才声明。 */
+    public String getBrowserOrientation() {
+        JSONObject json = browserActionJson();
+        if (json == null) return "";
+        String value = json.optString("orientation", json.optString("screenOrientation", "")).trim().toLowerCase(Locale.ROOT);
+        if (value.contains("landscape")) return "landscape";
+        if (value.contains("portrait")) return "portrait";
+        return "";
+    }
+
+    /** 二十二修：动作卡默认不跑广告清扫（CLEAN_JS）——py 明确声明的浏览器页按站方原样
+     *  显示，清扫的覆盖层规则会把游戏菜单弹层当广告层藏掉（四格菜单点不开）。
+     *  确需清扫的卡声明 "clean":true。普通浏览器/网页源清扫不变。 */
+    public boolean getBrowserClean() {
+        JSONObject json = browserActionJson();
+        if (json == null) return false;
+        Object value = json.opt("clean");
+        return Boolean.TRUE.equals(value)
+                || (value instanceof Number && ((Number) value).intValue() != 0)
+                || (value instanceof String && "true".equalsIgnoreCase(((String) value).trim()));
+    }
+
     public void checkPic(String pic) {
         if (getPic().isEmpty()) setPic(pic);
     }
