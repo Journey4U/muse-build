@@ -1873,8 +1873,12 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     private long mCleanErrLogAt;
     private int mPosition;
     private boolean mBarsVisible = true;
-    // 十七修：用户按菜单键主动收起顶栏后记住，点页面/页完/弹窗关闭都不自动唤回，只菜单键/返回键唤回。
-    private boolean mBarsUserHidden = false;
+    // 十八修：菜单键切换防重入/防连发。十七修收栏会改 WebView 高度（topMargin），吃瓜系重页
+    // resize 后整页重排 + 清扫观察者齐发，主线程长时间无响应（遥控器/鼠标全无反应）。
+    // 菜单键改为只切焦点、不收栏、不改尺寸，从根上避开 resize。
+    private boolean mMenuToggleBusy = false;
+    private long mMenuToggleAt = 0L;
+    private boolean mReleasingWebFocus = false;
 
     /** 一条线路：名 + 该线路的集列表（名/标识），页内切线路时整组换。 */
     private static class WebFlag {
@@ -2077,7 +2081,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         });
         // 1.8.37：WebView 失焦（焦点回顶栏等）→ 收键盘、恢复不可聚焦，遥控器照旧只在顶栏走。
         mBinding.web.setOnFocusChangeListener((view, hasFocus) -> {
-            if (!hasFocus) releaseWebFocus(false);
+            // 十八修：releaseWebFocus 内部交焦会同步触发本回调，防重入递归。
+            if (!hasFocus && !mReleasingWebFocus) releaseWebFocus(false);
         });
         // 黑屏修复 F：首扫前鼠标悬停/滚轮与遥控按键也吞掉（返回键放行），等同原 INVISIBLE 时页面收不到输入。
         mBinding.web.setOnHoverListener((view, event) -> mWebHidden);
@@ -2149,16 +2154,24 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
 
     /** 1.8.37：收键盘、WebView 恢复不可聚焦（与布局 focusable=false 一致）；toBack=true 时先把焦点交给顶栏「返回」。 */
     private void releaseWebFocus(boolean toBack) {
-        if (mBinding == null || mBinding.web == null) return;
-        hideIme();
-        if (toBack) {
-            // 十七修：顶栏被菜单键收起时「返回」在 GONE 容器里取不到焦，先唤回顶栏再交焦。
-            mBarsUserHidden = false;
-            showBars();
-            if (mBinding.back != null) mBinding.back.requestFocus();
+        if (mBinding == null || mBinding.web == null || mReleasingWebFocus) return;
+        mReleasingWebFocus = true;
+        try {
+            hideIme();
+            // 十八修：先让 WebView 不可聚焦再交焦，交焦同步触发的失焦回调被防重入挡住，
+            // 不在焦点回调里反复 setFocusable/requestFocus。
+            mBinding.web.setFocusableInTouchMode(false);
+            mBinding.web.setFocusable(false);
+            if (toBack && mBinding.back != null) {
+                showBars();
+                // 交焦延到下一帧：不在按键分发/焦点回调的同步栈里做焦点搜索。
+                mBinding.back.post(() -> {
+                    if (mBinding != null && mBinding.back != null && !isFinishing()) mBinding.back.requestFocus();
+                });
+            }
+        } finally {
+            mReleasingWebFocus = false;
         }
-        mBinding.web.setFocusableInTouchMode(false);
-        mBinding.web.setFocusable(false);
     }
 
     private void hideIme() {
@@ -2168,39 +2181,37 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     }
 
     /** 只留顶栏：常驻不自动隐藏（像浏览器一样）；全屏播放时顶栏由全屏视图接管隐藏。
-     *  十七修：用户按菜单键主动收起后，点页面/页完/弹窗关闭的 showBars 一律不唤回。 */
+     *  十八修：菜单键不再收栏（收栏改 WebView 高度触发重页 resize 死机，见 mMenuToggleBusy 注），
+     *  顶栏常驻，菜单键只切控制权，焦点框即当前控制方提示。 */
     private void showBars() {
         if (mCustomView != null) return;
-        if (mBarsUserHidden) {
-            mBarsVisible = false;
-            mBinding.topBar.setVisibility(View.GONE);
-            applyBarOffset();
-            return;
-        }
+        if (mBarsVisible && mBinding.topBar.getVisibility() == View.VISIBLE) return;
         mBarsVisible = true;
         mBinding.topBar.setVisibility(View.VISIBLE);
         mBinding.topBar.post(this::applyBarOffset);
     }
 
-    /** 十七修：菜单键收起顶栏，页面回到全屏高度，焦点交给网页（鼠标/触摸继续点页面元素）；
-     *  正在输入时不收键盘，搜索打字不被打断。 */
-    private void hideBars() {
-        mBarsUserHidden = true;
-        mBarsVisible = false;
-        mBinding.topBar.setVisibility(View.GONE);
-        applyBarOffset();
-        grabWebFocus();
-        if (!mBinding.web.onCheckIsTextEditor()) hideIme();
-    }
-
-    /** 十七修（Liu 定）：菜单键在顶栏与浏览器之间切换控制权，按当前焦点判向，不按顶栏显隐判：
-     *  当前在顶栏（返回/刷新/切源/推送任一）→ 收起顶栏、控制交给浏览器；
-     *  当前在浏览器（鼠标点过页面/输入框）→ 唤回顶栏、控制回顶栏「返回」并收键盘。
-     *  鼠标点页面后顶栏还显着时按菜单键是回顶栏，不会误收起。网页全屏时顶栏归全屏视图接管，不介入。 */
+    /** 十八修（Liu 定，十七修收栏版修正）：菜单键只在顶栏与浏览器之间切换控制权，不收栏、不改
+     *  WebView 尺寸——十七修收栏改 topMargin 使吃瓜系重页 resize 重排+清扫齐发，整机无响应。
+     *  当前在顶栏（返回/刷新/切源/推送任一）→ 焦点交给浏览器；当前在浏览器 → 焦点回顶栏「返回」
+     *  并收键盘。顶栏常驻，焦点框在「返回」上即工具栏控制、离开即浏览器控制。
+     *  防连发：350 ms 内重复菜单键只认第一次（遥控器连发/长按 repeat 已另挡）。 */
     private void toggleBars() {
-        if (mBinding == null || mCustomView != null) return;
-        if (mBinding.web.hasFocus()) releaseWebFocus(true);
-        else hideBars();
+        if (mBinding == null || mCustomView != null || mMenuToggleBusy) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - mMenuToggleAt < 350L) return;
+        mMenuToggleAt = now;
+        mMenuToggleBusy = true;
+        try {
+            if (mBinding.web.hasFocus()) {
+                releaseWebFocus(true);
+            } else {
+                grabWebFocus();
+                if (!mBinding.web.onCheckIsTextEditor()) hideIme();
+            }
+        } finally {
+            mMenuToggleBusy = false;
+        }
     }
 
     /** 十七修：菜单键在 Activity 层拦截——焦点在顶栏/网页/输入框哪一处都收得到，
@@ -6388,7 +6399,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     @Override
     protected void onBackInvoked() {
         if (mCustomView != null) mChromeClient.onHideCustomView();
-        else if (!mBarsVisible) { mBarsUserHidden = false; showBars(); } // 十七修：返回键唤回菜单键收起的顶栏
+        else if (!mBarsVisible) showBars();
         else if (mBinding.web.canGoBack()) mBinding.web.goBack();
         else finish();
     }
