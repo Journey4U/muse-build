@@ -42,6 +42,7 @@ import com.muse.android.tv.api.loader.PushMultiRes;
 import com.muse.android.tv.api.loader.BrowserMeta;
 import com.muse.android.tv.api.loader.HttpEpisodeResolver;
 import com.muse.android.tv.bean.Episode;
+import com.muse.android.tv.bean.Vod;
 import com.muse.android.tv.databinding.ActivityWebPlayBinding;
 import com.muse.android.tv.setting.Setting;
 import com.muse.android.tv.ui.adapter.EpisodeAdapter;
@@ -1891,6 +1892,18 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             this.names = names;
             this.ids = ids;
         }
+    }
+
+    /**
+     * 十九修：浏览器动作卡（vod_tag="action" + {"type":"browser",…}，见 Vod.isBrowserAction）
+     * 直接开壳内浏览器。是浏览器卡返回 true（入口不再走详情/播放器），否则 false 走原路径。
+     * textZoom 壳子暂无对应参数，忽略，不阻塞打开。
+     */
+    public static boolean startBrowserAction(Activity activity, Vod item, String key, String click) {
+        if (activity == null || item == null || !item.isBrowserAction()) return false;
+        start(activity, item.getBrowserTitle(), item.getBrowserUrl(), item.getBrowserHeaders(),
+                new ArrayList<>(), new ArrayList<>(), 0, key, "", click, new ArrayList<>());
+        return true;
     }
 
     public static void start(Activity activity, String title, String url, Map<String, String> header, ArrayList<String> names, ArrayList<String> ids, int position, String key, String flag, String click, ArrayList<String> flags) {

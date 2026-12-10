@@ -32,6 +32,7 @@ import com.muse.android.tv.model.SiteViewModel;
 import com.muse.android.tv.ui.activity.CollectActivity;
 import com.muse.android.tv.ui.activity.HomeActivity;
 import com.muse.android.tv.ui.activity.VideoActivity;
+import com.muse.android.tv.ui.activity.WebPlayActivity;
 import com.muse.android.tv.ui.base.BaseFragment;
 import com.muse.android.tv.ui.custom.CustomRowPresenter;
 import com.muse.android.tv.ui.custom.CustomScroller;
@@ -285,6 +286,7 @@ public class TypeFragment extends BaseFragment implements CustomScroller.Callbac
 
     @Override
     public void onItemClick(Vod item) {
+        if (WebPlayActivity.startBrowserAction(requireActivity(), item, getKey(), getSite() == null ? "" : getSite().getClick())) return;
         if (item.isAction()) {
             mViewModel.action(getKey(), item.getAction());
         } else if (item.isFolder()) {
@@ -299,7 +301,7 @@ public class TypeFragment extends BaseFragment implements CustomScroller.Callbac
 
     @Override
     public boolean onLongClick(Vod item) {
-        if (item.isAction() || item.isFolder()) return false;
+        if (item.isBrowserAction() || item.isAction() || item.isFolder()) return false;
         CollectActivity.start(requireActivity(), item.getName());
         return true;
     }
