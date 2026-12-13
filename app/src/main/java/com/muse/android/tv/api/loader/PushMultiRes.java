@@ -258,6 +258,7 @@ public final class PushMultiRes {
             long deadline = System.currentTimeMillis() + SYNTH_WAIT_MS;
             StringBuilder codes = new StringBuilder();
             Fetched got = null;
+            Fetched firstBody = null; // bika v9 P1-1：多头全非清单时保留首个 2xx 正文供 JSON 解包
             int pick = -1;
             int tried = 0;
             int notM3u8 = 0;
@@ -270,7 +271,7 @@ public final class PushMultiRes {
                 }
                 Fetched f = fetch(url, sets.get(i), Math.min(TIMEOUT_MS, left));
                 tried++;
-                if (f.code >= 200 && f.code < 300 && !f.ok()) notM3u8++;
+                if (f.code >= 200 && f.code < 300 && !f.ok()) { notM3u8++; if (firstBody == null) firstBody = f; }
                 codes.append("第").append(i + 1).append("套 ").append(f.code < 0 ? "失败" : String.valueOf(f.code)).append(f.code >= 200 && f.code < 300 && !f.ok() ? "(非m3u8)" : "");
                 if (f.ok()) {
                     got = f;
@@ -289,13 +290,24 @@ public final class PushMultiRes {
                     STALE.put(url, Boolean.TRUE);
                     log("推送地址已失效（各套都回 2xx 但不是清单），交播放页现解");
                 }
-                self = new Fetched(-1, "", url);
+                self = firstBody != null ? firstBody : new Fetched(-1, "", url);
             }
         } else {
             self = fetch(url, headers);
             if (self.code >= 200 && self.code < 300 && !self.ok()) {
                 STALE.put(url, Boolean.TRUE);
                 log("推送地址已失效（回 2xx 但不是清单），交播放页现解");
+            }
+        }
+        // bika v8：签名接口形假直链（取回 JSON {"url":"/m3v/…m3u8"} 不是清单）——
+        // 解出 JSON 里的真清单地址交播放器；解不出照原路（失效判定/原地址）。
+        // bika v10 P1-2：仅 2xx 可解包——403/500 错误体带 url 也不当真清单、不清 STALE。
+        if (!self.ok() && self.code >= 200 && self.code < 300) {
+            String unwrapped = unwrapJsonStream(self.text, self.finalUrl.isEmpty() ? url : self.finalUrl, url, headers);
+            if (!unwrapped.isEmpty()) {
+                log("签名接口 JSON 解出真清单：" + shortUrl(unwrapped));
+                STALE.remove(url);
+                return unwrapped;
             }
         }
         if (self.ok()) {
@@ -339,6 +351,132 @@ public final class PushMultiRes {
         }
         log("未找到多画质来源，照原地址播放（单档）");
         return url;
+    }
+
+    /**
+     * bika v8/v10/v11/v12：响应体是 JSON 且带流字段指向流地址时解出绝对地址，否则空。
+     * 仅 2xx 可解包（调用方门）；键优先级 stream/m3u8/play* 在通用 url 之前。
+     * v11 身份门（退回单）：验清单只证真清单、不证目标集，不得覆盖身份——
+     * 改名真集验清单路已砍，宁等不播错集。两遍扫描：第一遍收集全部候选，
+     * 第二遍只放行名干对应者（边界匹配、排除通用名、只认路径文件名段，
+     * 不认 query/host/目录子串）；无对应者不解，照原址/等待。
+     * 身份命中后再取回查 finalUrl：重定向终局文件名段名干不对应则拒，
+     * 不看终局状态码（403/404/500 终局别集同拒，v12）；取回失败终局未知
+     * （finalUrl=候选本身）不据此拒，身份已成立，交播放器原路重试。
+     */
+    private static String unwrapJsonStream(String text, String base, String target, Map<String, String> headers) {
+        try {
+            if (text == null) return "";
+            String t = text.trim();
+            if (!t.startsWith("{")) return "";
+            JSONObject o = new JSONObject(t);
+            List<String[]> cands = new ArrayList<>();
+            for (String k : new String[]{"stream", "m3u8", "playUrl", "play_url", "video_url", "url"}) {
+                String v = o.optString(k, "").trim();
+                if (v.isEmpty()) continue;
+                String abs = resolve(base, v);
+                String low = abs.toLowerCase(Locale.ROOT);
+                int q = low.indexOf('?');
+                String p = q > 0 ? low.substring(0, q) : low;
+                if (!((low.startsWith("http://") || low.startsWith("https://"))
+                        && (p.endsWith(".m3u8") || p.endsWith(".mp4")))) continue;
+                cands.add(new String[]{k, abs});
+            }
+            for (String[] c : cands) {
+                if (!unwrapMatchesTarget(c[1], target)) {
+                    log("JSON 解包候选身份不符（键 " + c[0] + "），不用：" + shortUrl(c[1]));
+                    continue;
+                }
+                Fetched f = fetch(c[1], headers);
+                // v12：终局检查不看状态码——已知终局别集（403/404/500 同形）即拒；
+                // 取回失败 finalUrl=候选本身（终局未知）不据此拒，声明保留。
+                if (!TextUtils.isEmpty(f.finalUrl)
+                        && !f.finalUrl.equals(c[1]) && !unwrapMatchesTarget(f.finalUrl, target)) {
+                    log("JSON 解包候选重定向终局身份不符（键 " + c[0] + "），不用：" + shortUrl(f.finalUrl));
+                    continue;
+                }
+                return c[1];
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    /** 通用名干：多集同名，出现即无法区分集身份，一律不作对应证据。 */
+    private static boolean unwrapGenericStem(String stem) {
+        switch (stem) {
+            case "master": case "playlist": case "stream": case "index": case "video":
+            case "play": case "player": case "default": case "main": case "file":
+            case "media": case "output": case "hls": case "live": case "vod":
+            case "movie": case "episode": case "chunklist": case "manifest":
+            case "source": case "download": case "watch": case "content": case "data":
+            case "fullhd": case "hd": case "sd": case "4k": case "8k":
+            case "240p": case "360p": case "480p": case "540p": case "720p":
+            case "1080p": case "1440p": case "2160p": case "4320p":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 地址的媒体文件名干（小写，含点分段如 ep40.fullhd）。
+     * fromEncodedPath=true（目标签名址）：先解码，在解码串里取最后一个
+     * /或= 后的媒体文件名（编码 path 里的 {hash}.m3u8）。
+     * false（候选/终局址）：只认路径最后一段文件名，query/host/目录不算。
+     */
+    private static String unwrapMediaStem(String url, boolean fromEncodedPath) {
+        try {
+            if (TextUtils.isEmpty(url)) return "";
+            if (fromEncodedPath) {
+                String decoded = Uri.decode(url);
+                Matcher m = Pattern.compile("(?i)(?:^|[/=])([^/?&#\\s]+)\\.(?:m3u8|mp4)(?:[?&#]|$)").matcher(decoded);
+                String stem = "";
+                while (m.find()) stem = m.group(1);
+                return stem.toLowerCase(Locale.ROOT);
+            }
+            String p = url;
+            int cut = p.length();
+            int q = p.indexOf('?');
+            if (q >= 0) cut = Math.min(cut, q);
+            int h = p.indexOf('#');
+            if (h >= 0) cut = Math.min(cut, h);
+            p = p.substring(0, cut);
+            int slash = p.lastIndexOf('/');
+            String seg = slash >= 0 ? p.substring(slash + 1) : p;
+            seg = Uri.decode(seg);
+            String low = seg.toLowerCase(Locale.ROOT);
+            if (low.endsWith(".m3u8")) return low.substring(0, low.length() - 5);
+            if (low.endsWith(".mp4")) return low.substring(0, low.length() - 4);
+            return "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /**
+     * bika v11：候选路径文件名干与目标名干边界对应才算同一集。
+     * 目标名干通用/过短/纯数字无法区分集身份，一律不对应（宁等不播错集）；
+     * 候选名干须等于目标名干，或以 -_. 为界含目标名干（hash_720p、ep40.fullhd.720），
+     * 子串粘连（xhash、hashx、ep400 含 ep40）不算。
+     */
+    private static boolean unwrapMatchesTarget(String abs, String target) {
+        String stem = unwrapMediaStem(target, true);
+        if (stem.length() < 4 || unwrapGenericStem(stem)) return false;
+        boolean hasLetter = false;
+        for (int i = 0; i < stem.length(); i++) {
+            char c = stem.charAt(i);
+            if (c >= 'a' && c <= 'z') { hasLetter = true; break; }
+        }
+        if (!hasLetter) return false;
+        String cand = unwrapMediaStem(abs, false);
+        if (cand.isEmpty() || unwrapGenericStem(cand)) return false;
+        if (cand.equals(stem)) return true;
+        return cand.startsWith(stem + "-") || cand.startsWith(stem + "_") || cand.startsWith(stem + ".")
+                || cand.endsWith("-" + stem) || cand.endsWith("_" + stem) || cand.endsWith("." + stem)
+                || cand.contains("-" + stem + "-") || cand.contains("-" + stem + "_") || cand.contains("-" + stem + ".")
+                || cand.contains("_" + stem + "-") || cand.contains("_" + stem + "_") || cand.contains("_" + stem + ".")
+                || cand.contains("." + stem + "-") || cand.contains("." + stem + "_") || cand.contains("." + stem + ".");
     }
 
     private static String synthesize(List<Def> defs, Map<String, String> headers) {

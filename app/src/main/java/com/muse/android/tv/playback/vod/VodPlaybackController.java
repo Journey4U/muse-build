@@ -6,6 +6,8 @@ import android.webkit.CookieManager;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaMetadata;
 
+import com.github.catvod.crawler.DebugLogStore;
+import com.github.catvod.crawler.diagnostics.LogCategory;
 import com.github.catvod.net.OkHttp;
 import com.muse.android.tv.App;
 import com.muse.android.tv.R;
@@ -255,6 +257,11 @@ public class VodPlaybackController {
         seamless(selected, force);
     }
 
+    private static String tail(String u) {
+        if (u == null || u.isEmpty()) return "空";
+        return u.length() <= 48 ? u : "…" + u.substring(u.length() - 48);
+    }
+
     public void selectEpisode(Episode item) {
         if (!state.hasFlags()) return;
         cancelAutoPlay();
@@ -280,7 +287,9 @@ public class VodPlaybackController {
     }
 
     private void playEpisode(Episode item) {
+        // bika v9 切集定位日志：集名+url 尾段+pageUrl 有无+预加载命中与否，一行对齐实际请求。
         Result result = preloader.consume(item);
+        try { DebugLogStore.add(LogCategory.PLAY, "VodCtl", "切集 " + item.getName() + " url尾=" + tail(item.getUrl()) + " pageUrl=" + (item.getPageUrl() == null || item.getPageUrl().isEmpty() ? "空" : tail(item.getPageUrl())) + " 预加载=" + (result != null ? "命中:" + tail(result.getRealUrl()) : "未命中"), false); } catch (Throwable ignored) {}
         // push v4：切集前不再先停播——解析失败（或探活失败）时旧流继续播；新地址确认可播后才在 applyPlaybackResult 里停旧流。
         if (result == null) requestSelectedEpisode();
         else applyPlaybackResult(result, VodPlayRequest.create(host.getVodKey(), state.getFlag(), item));
@@ -347,7 +356,8 @@ public class VodPlaybackController {
     }
 
     /**
-     * push v5：过期流报错恢复。当前集是推送集（pageUrl 非空）且本次报错尚未重取过时，
+     * push v5：过期流报错恢复。当前集是推送集（pageUrl 非空，或 bika v7 新表直链集
+     * pageUrl 已清空但集 url 本身是直链）且本次报错尚未重取过时，
      * 捕获报错位置、经宿主走 HttpEpisodeResolver 重取新鲜流；返回 true 表示已接手恢复
      * （reset 与 fallback 均暂缓，等异步回调定夺），false 表示走正常报错路。
      * 宿主不认（返回 false）时清守卫、回落正常路；重取失败时宿主再调 playbackError，
@@ -368,7 +378,12 @@ public class VodPlaybackController {
         // 2026-11-30 B：推送集拿到失效清单（站方回 200 文字页、播放器报清单/容器解析错）同样重取一次（守卫不变）。
         if (!isHttpError(msg) && !isManifestParseError(msg)) return false;
         Episode episode = state.getEpisode();
-        if (episode == null || TextUtils.isEmpty(episode.getPageUrl())) return false;
+        // bika v7（P1-3）：新表直链集落地已清 pageUrl 直放、无播放页可重解析，报错时
+        // pageUrl 空但集 url 本身是直链同样进恢复，宿主重放本集直链（站方 302 偶发
+        // 失败重试一次）；守卫 pushErrorRecoveryTried 仍只一次、实播满 5 秒才重新武装，
+        // 同集 selectEpisode 重放不清除卫。pageUrl 非空原路不变；pageUrl 空且集 url
+        // 非直链（普通源集）仍不进恢复，走正常报错路。
+        if (episode == null || (TextUtils.isEmpty(episode.getPageUrl()) && !isPushDirectStream(episode.getUrl()))) return false;
         pushErrorRecoveryTried = true;
         pushRecoveryEpisode = episode;
         long position = host.getPlayerPosition();
@@ -379,6 +394,44 @@ public class VodPlaybackController {
             return false;
         }
         return true;
+    }
+
+    /** bika v7（P1-3）：集 url 本身是否直链流——判据与宿主 VideoActivity.isBrowserDirectStream
+     * 同口径（绝对 http(s):// + 流后缀，内部空白/控制符/反斜杠混淆不算），保证控制器放行
+     * 的新表直链集宿主恢复路一定认、宿主认的控制器一定放行，不出现门后不可达。 */
+
+    /** bika v8（与宿主同口径）：假直链——流后缀只在 query 的 URL 编码路径里（如签名接口
+     * /api/cdn/sign?path=%2Fcdn%2Fvideo%2F…%2Fxxx.m3u8，取回是 JSON 不是清单）。
+     * 路径段本身带流后缀的真直链、query 里未编码文件名的（麦田 NB
+     * getM3u8?url=NBY-xxx.m3u8）、disposition 的 .mp4%22 形都不算假直链。 */
+    private static boolean isEncodedPathMediaQuery(String low) {
+        int q = low.indexOf('?');
+        if (q < 0) return false;
+        String path = low.substring(0, q);
+        if (path.endsWith(".m3u8") || path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".ts")
+                || path.endsWith(".flv") || path.endsWith(".mov") || path.endsWith(".webm")
+                || path.endsWith(".m4s") || path.endsWith(".mpd")) return false;
+        // bika v9 P1-2：%2f 与流后缀须在同一 query 参数内（跨参的 referer=%2F..&url=x.m3u8
+        // 是麦田形真直链，不误杀）；后缀须在该参末尾（可带 %22/%27 收尾）。
+        String query = low.substring(q + 1);
+        int hash = query.indexOf('#');
+        if (hash >= 0) query = query.substring(0, hash);
+        for (String param : query.split("&")) {
+            if (!param.contains("%2f")) continue;
+            String v = param;
+            if (v.endsWith("%22") || v.endsWith("%27")) v = v.substring(0, v.length() - 3);
+            for (String sfx : new String[]{".m3u8", ".mp4", ".mkv", ".ts", ".flv", ".mov", ".webm", ".m4s", ".mpd"})
+                if (v.endsWith(sfx)) return true;
+        }
+        return false;
+    }
+    private static boolean isPushDirectStream(String url) {
+        if (TextUtils.isEmpty(url)) return false;
+        String u = url.trim().toLowerCase(Locale.US);
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return false;
+        if (java.util.regex.Pattern.compile("[\\x00-\\x20\\x7f\\\\]").matcher(u).find()) return false;
+        if (isEncodedPathMediaQuery(u)) return false;
+        return java.util.regex.Pattern.compile("\\.(?:m3u8|mp4|mkv|ts|flv|mov|webm|m4s|mpd)(?:$|[?#&]|%22|%27|\\\"|')").matcher(u).find();
     }
 
     /** 2026-11-30 B：播放器报清单/容器解析错（Exo 的 Manifest/Container Malformed·Unsupported）。 */
