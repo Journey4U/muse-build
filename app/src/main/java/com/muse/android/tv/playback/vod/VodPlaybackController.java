@@ -347,7 +347,8 @@ public class VodPlaybackController {
     }
 
     /**
-     * push v5：过期流报错恢复。当前集是推送集（pageUrl 非空）且本次报错尚未重取过时，
+     * push v5：过期流报错恢复。当前集是推送集（pageUrl 非空，或 bika v7 新表直链集
+     * pageUrl 已清空但集 url 本身是直链）且本次报错尚未重取过时，
      * 捕获报错位置、经宿主走 HttpEpisodeResolver 重取新鲜流；返回 true 表示已接手恢复
      * （reset 与 fallback 均暂缓，等异步回调定夺），false 表示走正常报错路。
      * 宿主不认（返回 false）时清守卫、回落正常路；重取失败时宿主再调 playbackError，
@@ -359,7 +360,12 @@ public class VodPlaybackController {
         // 2026-11-30 B：推送集拿到失效清单（站方回 200 文字页、播放器报清单/容器解析错）同样重取一次（守卫不变）。
         if (!isHttpPlaybackError(msg) && !isManifestParseError(msg)) return false;
         Episode episode = state.getEpisode();
-        if (episode == null || TextUtils.isEmpty(episode.getPageUrl())) return false;
+        // bika v7（P1-3）：新表直链集落地已清 pageUrl 直放、无播放页可重解析，报错时
+        // pageUrl 空但集 url 本身是直链同样进恢复，宿主重放本集直链（站方 302 偶发
+        // 失败重试一次）；守卫 pushErrorRecoveryTried 仍只一次、实播满 5 秒才重新武装，
+        // 同集 selectEpisode 重放不清除卫。pageUrl 非空原路不变；pageUrl 空且集 url
+        // 非直链（普通源集）仍不进恢复，走正常报错路。
+        if (episode == null || (TextUtils.isEmpty(episode.getPageUrl()) && !isPushDirectStream(episode.getUrl()))) return false;
         pushErrorRecoveryTried = true;
         pushRecoveryEpisode = episode;
         long position = host.getPlayerPosition();
@@ -378,6 +384,17 @@ public class VodPlaybackController {
         String lower = msg.toLowerCase(Locale.ROOT);
         if (lower.contains("http") || lower.contains("response code") || lower.contains("status code")) return true;
         return java.util.regex.Pattern.compile("\\b(400|401|403|404|405|410|429|500|502|503|504)\\b").matcher(msg).find();
+    }
+
+    /** bika v7（P1-3）：集 url 本身是否直链流——判据与宿主 VideoActivity.isBrowserDirectStream
+     * 同口径（绝对 http(s):// + 流后缀，内部空白/控制符/反斜杠混淆不算），保证控制器放行
+     * 的新表直链集宿主恢复路一定认、宿主认的控制器一定放行，不出现门后不可达。 */
+    private static boolean isPushDirectStream(String url) {
+        if (TextUtils.isEmpty(url)) return false;
+        String u = url.trim().toLowerCase(Locale.US);
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return false;
+        if (java.util.regex.Pattern.compile("[\\x00-\\x20\\x7f\\\\]").matcher(u).find()) return false;
+        return java.util.regex.Pattern.compile("\\.(?:m3u8|mp4|mkv|ts|flv|mov|webm|m4s|mpd)(?:$|[?#&]|%22|%27|\\\"|')").matcher(u).find();
     }
 
     /** 2026-11-30 B：播放器报清单/容器解析错（Exo 的 Manifest/Container Malformed·Unsupported）。 */
