@@ -827,6 +827,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                             public void onResolved(String stream, Map<String, String> headers) {
                                 if (isHostFinishing() || seq != mWebResolveSeq) return;
                                 result.setUrl(stream);
+                                headers = withFreshWebCookie(headers, stream, stalePage);
                                 if (headers != null && !headers.isEmpty()) {
                                     if (result.getHeader().isEmpty()) result.setHeader(new LinkedHashMap<>(headers));
                                     else result.getHeader().putAll(headers);
@@ -877,6 +878,60 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         }
     }
 
+    /**
+     * youzidj 修（2026-12-13，通用不认站名）：现解/切集交付头现取浏览器 Cookie——HTTP 解析器
+     * 解出的流地址若靠浏览器 grant cookie 才放行（凭证类站点），解析器头里没有这份 cookie；
+     * 交付时刻从 CookieManager 按流地址现取（流 host 的 cookie 恒可送该 host；页面 host 与
+     * 流 host 同域/互为子域时合并页面 cookie，跨站不合并页面登录态），新鲜值按名覆盖旧值。
+     * 浏览器已种下该集 grant 时切集即带对 cookie；浏览器从未点播该集时 jar 里没有凭证，
+     * 本函数变不出凭证（残留见包 README）。解析器自带 cookie 不删（来源不明，不外送判定不做）。
+     */
+    private static Map<String, String> withFreshWebCookie(Map<String, String> headers, String stream, String page) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (headers != null) out.putAll(headers);
+        try {
+            if (TextUtils.isEmpty(stream)) return out;
+            String streamCk = android.webkit.CookieManager.getInstance().getCookie(stream);
+            String pageCk = TextUtils.isEmpty(page) ? null
+                    : android.webkit.CookieManager.getInstance().getCookie(page);
+            String sh = Uri.parse(stream).getHost();
+            String ph = TextUtils.isEmpty(page) ? null : Uri.parse(page).getHost();
+            boolean related = sh != null && ph != null && (sh.equalsIgnoreCase(ph)
+                    || sh.toLowerCase(Locale.US).endsWith("." + ph.toLowerCase(Locale.US))
+                    || ph.toLowerCase(Locale.US).endsWith("." + sh.toLowerCase(Locale.US)));
+            String fresh = related && !TextUtils.isEmpty(pageCk)
+                    ? mergeWebCookieStrings(pageCk, streamCk) : streamCk;
+            if (!TextUtils.isEmpty(fresh)) {
+                String old = null;
+                Iterator<Map.Entry<String, String>> it = out.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<String, String> e = it.next();
+                    if (e.getKey() != null && e.getKey().equalsIgnoreCase("Cookie")) {
+                        old = e.getValue();
+                        it.remove();
+                    }
+                }
+                out.put("Cookie", TextUtils.isEmpty(old) ? fresh : mergeWebCookieStrings(old, fresh));
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private static String mergeWebCookieStrings(String base, String override) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        for (String src : new String[]{base, override}) {
+            if (src == null) continue;
+            for (String part : src.split(";")) {
+                String p = part.trim();
+                int eq = p.indexOf('=');
+                if (eq <= 0) continue;
+                map.put(p.substring(0, eq).trim(), p);
+            }
+        }
+        return String.join("; ", map.values());
+    }
+
     /** push v45/v27：网页源解出的地址起播前升级多画质（同推送 v43/v25 的 PushMultiRes；失败/非 m3u8 照原地址）。 */
     private void startWebMultiRes(Result result, boolean useParse, long startPositionMs, MediaMetadata metadata, int seq) {
         String u = result.getUrl().v();
@@ -921,7 +976,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                             hideProgress();
                             // push v6 Layer 1：与 HTTP 路同一守卫——解析中用户已切走别的集时不回切。
                             if (isHostFinishing() || !episode.isSelected()) return;
-                            mWebEpHeaders = headers == null ? Collections.emptyMap() : headers;
+                            mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
                             episode.setUrl(url);
                             mVod.playResolvedEpisode(episode);
                         }
@@ -951,7 +1006,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                 hideProgress();
                 // push v6 Layer 1：解析中用户已切走别的集时不回切；已选中的集只重跑 playEpisode，不重进 selectEpisode（重进会再写一次历史，旧集位置污染新集槽）。
                 if (isHostFinishing() || !episode.isSelected()) return;
-                mWebEpHeaders = headers == null ? Collections.emptyMap() : headers;
+                mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
                 episode.setUrl(url);
                 mVod.playResolvedEpisode(episode);
             }
@@ -974,7 +1029,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                             hideProgress();
                             // push v6 Layer 1：与 HTTP 路同一守卫——解析中用户已切走别的集时不回切。
                             if (isHostFinishing() || !episode.isSelected()) return;
-                            mWebEpHeaders = headers == null ? Collections.emptyMap() : headers;
+                            mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
                             episode.setUrl(url);
                             mVod.playResolvedEpisode(episode);
                         }
@@ -1024,7 +1079,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
             public void onResolved(String url, Map<String, String> headers) {
                 hideProgress();
                 if (isHostFinishing() || !episode.isSelected()) return;
-                mWebEpHeaders = headers == null ? Collections.emptyMap() : headers;
+                mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
                 episode.setUrl(url);
                 mVod.selectEpisode(episode);
             }

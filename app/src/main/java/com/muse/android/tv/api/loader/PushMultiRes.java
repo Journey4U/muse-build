@@ -50,6 +50,13 @@ import okhttp3.ResponseBody;
  * Referer=当前页 → 不带 Referer），取推送地址这一步（原本就有的第一次取清单）按序试，首个 2xx 且以 #EXTM3U 开头的
  * 那套即为选中头：后续找主清单/合成都用它，并交回播放器（Exo、MPV 的子清单/分片/key 请求都走这套头）。
  * 不另起网络往返；单次超时 5 秒、几套合计不超过 7 秒（沿用现值）；都不成照原头。记一行「播放」日志（选中第几套、各套状态码）。
+ *
+ * youzidj 修（2026-12-13，通用不认站名）：候选头第一套改为「新鲜 Cookie + Referer=当前页」
+ * （WPA offerPushHeaderSets 登记，选中后 chosenHeaders 交播放器、分片同头）；取清单全部尝试
+ * 都回 401/403 且非清单时同样判 STALE 交播放页现解——凭证类站点无 grant cookie 时清单地址
+ * 回 403 JSON，原判只认 2xx 非清单，失效地址直交播放器报 Manifest Malformed。口径收紧：
+ * 只有全部尝试都 401/403 才判；混有 2xx 非清单维持原判（不判）；网络失败（-1）不判。
+ * 风险：真 403 防盗链站会多走一次播放页现解，现解失败照原地址起播（既有回落），不播错集。
  */
 public final class PushMultiRes {
 
@@ -80,6 +87,7 @@ public final class PushMultiRes {
     private static final Map<String, Map<String, String>> CHOSEN = lru(32);
     // 2026-11-30 A（麦田 NB 推送第一集）：取推送地址时每套头都是「2xx 但不是 m3u8」（限时地址已失效，站方回文字页）→ 记为失效，
     // 推送落地据此改用播放页现解（VideoActivity），不把失效地址交播放器。只看这一次取回的结构，不认站名。
+    // youzidj 修：全部尝试都 401/403 非清单（凭证缺失/过期）同判失效，口径见类注释。
     private static final Map<String, Boolean> STALE = lru(16);
 
     private PushMultiRes() {
@@ -174,7 +182,7 @@ public final class PushMultiRes {
     }
 
     /**
-     * push v49/v33：登记推送地址的候选请求头（按试的顺序：原样嗅到的头 → Referer=当前页 → 不带 Referer；
+     * push v49/v33：登记推送地址的候选请求头（按试的顺序：新鲜 Cookie+Referer=当前页 → 原样嗅到的头 → 新鲜 Cookie 不带 Referer；
      * 重复的已由调用方去掉）。主线程调用。只登记、不联网；upgrade 取推送地址那一步按序试。
      */
     public static void offerHeaders(String stream, List<Map<String, String>> sets) {
@@ -198,7 +206,8 @@ public final class PushMultiRes {
         return h == null ? null : new LinkedHashMap<>(h);
     }
 
-    /** 2026-11-30 A：upgrade 取推送地址时所有候选头都回「2xx 但不是 m3u8」（地址已失效）。没取过、或有一套取到清单/报 HTTP 错时为 false。 */
+    /** 2026-11-30 A + youzidj 修：upgrade 取推送地址时全部尝试都回「2xx 但不是 m3u8」，或全部都回
+     * 401/403 非清单（地址已失效/凭证缺失）。没取过、混有其他状态、或有一套取到清单时为 false。 */
     public static boolean isStale(String url) {
         return !TextUtils.isEmpty(url) && STALE.containsKey(url);
     }
@@ -262,6 +271,7 @@ public final class PushMultiRes {
             int pick = -1;
             int tried = 0;
             int notM3u8 = 0;
+            int authFail = 0; // youzidj 修：全部尝试都 401/403 非清单同判失效
             for (int i = 0; i < sets.size(); i++) {
                 long left = deadline - System.currentTimeMillis();
                 if (codes.length() > 0) codes.append("，");
@@ -272,6 +282,7 @@ public final class PushMultiRes {
                 Fetched f = fetch(url, sets.get(i), Math.min(TIMEOUT_MS, left));
                 tried++;
                 if (f.code >= 200 && f.code < 300 && !f.ok()) { notM3u8++; if (firstBody == null) firstBody = f; }
+                if (isAuthFail(f)) authFail++;
                 codes.append("第").append(i + 1).append("套 ").append(f.code < 0 ? "失败" : String.valueOf(f.code)).append(f.code >= 200 && f.code < 300 && !f.ok() ? "(非m3u8)" : "");
                 if (f.ok()) {
                     got = f;
@@ -282,13 +293,18 @@ public final class PushMultiRes {
             if (got != null) {
                 headers = new LinkedHashMap<>(sets.get(pick));
                 CHOSEN.put(url, new LinkedHashMap<>(headers));
-                log("取清单试头：选中第" + (pick + 1) + "套（" + headerSetName(pick, sets.size()) + "）；" + codes);
+                log("取清单试头：选中第" + (pick + 1) + "套（" + headerSetName(sets.get(pick)) + "）；" + codes);
                 self = got;
             } else {
                 log("取清单试头：" + sets.size() + " 套都不成，照原头播放；" + codes);
                 if (tried > 0 && notM3u8 == tried) {
                     STALE.put(url, Boolean.TRUE);
                     log("推送地址已失效（各套都回 2xx 但不是清单），交播放页现解");
+                } else if (tried > 0 && authFail == tried) {
+                    // youzidj 修：全套 401/403 非清单——凭证缺失/过期，交播放页现解；
+                    // 混有 2xx 非清单或网络失败时 authFail<tried，不判（维持原判）。
+                    STALE.put(url, Boolean.TRUE);
+                    log("推送地址凭证失效（各套都回 401/403 且不是清单），交播放页现解");
                 }
                 self = firstBody != null ? firstBody : new Fetched(-1, "", url);
             }
@@ -297,6 +313,11 @@ public final class PushMultiRes {
             if (self.code >= 200 && self.code < 300 && !self.ok()) {
                 STALE.put(url, Boolean.TRUE);
                 log("推送地址已失效（回 2xx 但不是清单），交播放页现解");
+            } else if (isAuthFail(self)) {
+                // youzidj 修：单套头（无候选登记）取清单 401/403 非清单同判失效交现解；
+                // 网络失败 code=-1 不判。
+                STALE.put(url, Boolean.TRUE);
+                log("推送地址凭证失效（回 401/403 且不是清单），交播放页现解");
             }
         }
         // bika v8：签名接口形假直链（取回 JSON {"url":"/m3v/…m3u8"} 不是清单）——
@@ -758,10 +779,25 @@ public final class PushMultiRes {
         }
     }
 
-    private static String headerSetName(int i, int n) {
-        if (n == 3) return i == 0 ? "原样嗅到的头" : (i == 1 ? "Referer=当前页" : "不带 Referer");
-        if (i == n - 1) return "不带 Referer";
-        return i == 0 ? "原样嗅到的头" : "Referer=当前页";
+    /** youzidj 修：选中头按结构命名（去重后套数/次序不定，按位置猜名会记错日志）。 */
+    private static String headerSetName(Map<String, String> set) {
+        boolean ref = false;
+        boolean cookie = false;
+        if (set != null) for (String k : set.keySet()) {
+            if (k == null) continue;
+            if (k.equalsIgnoreCase("Referer")) ref = true;
+            if (k.equalsIgnoreCase("Cookie")) cookie = true;
+        }
+        if (ref && cookie) return "Referer+Cookie";
+        if (ref) return "Referer=当前页";
+        if (cookie) return "Cookie 不带 Referer";
+        return "不带 Referer/Cookie";
+    }
+
+    /** youzidj 修：401/403 且正文不是清单（凭证缺失/过期形）。网络失败 code=-1 不算。 */
+    private static boolean isAuthFail(Fetched f) {
+        return f != null && (f.code == 401 || f.code == 403)
+                && (f.text == null || !f.text.trim().startsWith("#EXTM3U"));
     }
 
     private static Fetched fetch(String url, Map<String, String> headers) {
