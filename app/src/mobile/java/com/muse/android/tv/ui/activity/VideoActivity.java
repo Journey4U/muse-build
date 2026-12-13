@@ -65,6 +65,7 @@ import com.muse.android.tv.db.AppDatabase;
 import com.muse.android.tv.event.CastEvent;
 import com.muse.android.tv.event.RefreshEvent;
 import com.muse.android.tv.impl.CustomTarget;
+import com.muse.android.tv.impl.ParseCallback;
 import com.muse.android.tv.model.VideoViewModel;
 import com.muse.android.tv.playback.PlaybackAction;
 import com.muse.android.tv.playback.PlaybackIntent;
@@ -77,6 +78,7 @@ import com.muse.android.tv.playback.vod.VodPlaybackController;
 import com.muse.android.tv.playback.vod.VodPlaybackHost;
 import com.muse.android.tv.playback.vod.VodPlaybackMedia;
 import com.muse.android.tv.player.media.PlaySpec;
+import com.muse.android.tv.player.parse.ParseJob;
 import com.muse.android.tv.service.PlaybackService;
 import com.muse.android.tv.setting.DanmakuSetting;
 import com.muse.android.tv.setting.PlayerSetting;
@@ -107,7 +109,9 @@ import com.muse.android.tv.utils.Clock;
 import com.muse.android.tv.utils.FileChooser;
 import com.muse.android.tv.utils.FileUtil;
 import com.muse.android.tv.utils.ImgUtil;
+import com.muse.android.tv.utils.DownloadHandoff;
 import com.muse.android.tv.utils.Notify;
+import com.muse.android.tv.utils.Task;
 import com.muse.android.tv.ui.custom.CustomWebView;
 import com.muse.android.tv.utils.PiP;
 import com.muse.android.tv.utils.ResUtil;
@@ -126,6 +130,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.text.DecimalFormat;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -162,6 +167,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     private boolean mMediaInfo;
     /** #104：本详情是否已发起过播放请求（onPlaybackRequested 置位，新详情 renderDetail 时清零）。 */
     private boolean mPlayRequested;
+    private boolean mDownloading;
     /** push v17 F4(a)：applyBrowserLines 是否已把全集表摆进 vod（摆了表但认不出当前集时返回 -1，applyBrowserMeta 不走单线回落）。 */
     private boolean mBrowserLinesApplied;
     /** push v18 (c)：浏览器内点集解流进行中的回调（销毁时取消该单）。 */
@@ -533,6 +539,8 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     @SuppressLint("ClickableViewAccessibility")
     protected void initEvent() {
         mBinding.name.setOnClickListener(view -> onName());
+        // 主线下载（只主线手机有）：sw600dp 版 activity_video 没有下载钮，绑定字段可能为空，判空防平板进详情崩。
+        if (mBinding.download != null) mBinding.download.setOnClickListener(view -> onDownload());
         mBinding.more.setOnClickListener(view -> onMore());
         mBinding.actor.setOnClickListener(view -> onActor());
         mBinding.content.setOnClickListener(view -> onContent());
@@ -799,6 +807,94 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     @Override
     public void replay(long position) {
         player().replay(position);
+    }
+
+    /** 下载当前选中的一集:与播放走同一条解析链(playerContent,必要时再走 ParseJob),
+     * 拿到真实播放地址后连同请求头交给 1DM 下载;本 App 不内置下载引擎。 */
+    private void onDownload() {
+        if (mDownloading) return;
+        Flag flag = mFlagAdapter == null || mFlagAdapter.isEmpty() ? null : mFlagAdapter.get(mFlagAdapter.getPosition());
+        Episode episode = null;
+        if (mEpisodeAdapter != null && !mEpisodeAdapter.getItems().isEmpty()) {
+            int pos = Math.min(Math.max(mEpisodeAdapter.getPosition(), 0), mEpisodeAdapter.getItems().size() - 1);
+            episode = mEpisodeAdapter.getItems().get(pos);
+        }
+        if (flag == null || episode == null) {
+            Notify.show("暂无可下载的剧集");
+            return;
+        }
+        mDownloading = true;
+        Notify.show("正在解析下载地址…");
+        String key = getKey();
+        String flagName = flag.getFlag();
+        String episodeUrl = episode.getUrl();
+        String fileName = buildDownloadName(episode);
+        Task.execute(() -> {
+            try {
+                Result result = SiteApi.playerContent(key, flagName, episodeUrl);
+                App.post(() -> onDownloadResult(result, fileName));
+            } catch (Exception e) {
+                App.post(() -> {
+                    mDownloading = false;
+                    Notify.show("解析下载地址失败");
+                });
+            }
+        });
+    }
+
+    private void onDownloadResult(Result result, String fileName) {
+        String url = result == null ? "" : result.getUrl().v();
+        if (url == null || url.isEmpty()) {
+            mDownloading = false;
+            Notify.show("解析下载地址失败");
+            return;
+        }
+        if (url.startsWith("novel://") || url.startsWith("pics://")) {
+            mDownloading = false;
+            Notify.show("这一集不是视频，无法下载");
+            return;
+        }
+        if (result.getDrm() != null) {
+            mDownloading = false;
+            Notify.show("该视频受 DRM 保护，无法下载");
+            return;
+        }
+        if (result.needParse() || result.isUseParse()) {
+            ParseJob.create(new ParseCallback() {
+                @Override
+                public void onParseSuccess(Map<String, String> headers, String parsedUrl, String from) {
+                    mDownloading = false;
+                    Map<String, String> merged = new HashMap<>(result.getHeader());
+                    if (headers != null) merged.putAll(headers);
+                    DownloadHandoff.start(VideoActivity.this, parsedUrl, withExtension(fileName, parsedUrl), merged);
+                }
+
+                @Override
+                public void onParseError() {
+                    mDownloading = false;
+                    Notify.show("解析下载地址失败");
+                }
+            }).start(result, result.isUseParse());
+        } else {
+            mDownloading = false;
+            String realUrl = result.getRealUrl();
+            DownloadHandoff.start(this, realUrl, withExtension(fileName, realUrl), result.getHeader());
+        }
+    }
+
+    private String buildDownloadName(Episode episode) {
+        String name = getName();
+        String ep = episode == null ? "" : Objects.toString(episode.getName(), "");
+        String full = ep.isEmpty() || ep.equals(name) ? name : name + "-" + ep;
+        return full == null ? "" : full.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+    }
+
+    private static String withExtension(String name, String url) {
+        if (name == null || name.isEmpty() || url == null) return name;
+        String path = url.split("[?#]")[0].toLowerCase();
+        if (path.endsWith(".m3u8")) return name + ".mp4";
+        for (String ext : new String[]{".mp4", ".mkv", ".avi", ".mov", ".flv", ".ts", ".webm", ".rmvb"}) if (path.endsWith(ext)) return name + ext;
+        return name;
     }
 
     /**
@@ -1764,7 +1860,9 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     private String pushStalePage(String url) {
         if (!PushMultiRes.isStale(url)) return null;
         Episode ep = mVod == null ? null : mVod.currentEpisode();
-        String page = ep != null ? ep.getPageUrl() : getIntent().getStringExtra("browserPage");
+        // bika v9：stale 现解只认当前集自有播放页，绝不退整页 browserPage——
+        // 文章/详情页现解默认第1集，切集判 stale 时会把目标集换成第1集内容。
+        String page = ep != null ? ep.getPageUrl() : null;
         if (TextUtils.isEmpty(page) || page.equals(url) || !(page.startsWith("http://") || page.startsWith("https://"))) return null;
         return page;
     }
@@ -1802,12 +1900,23 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     /** push v2：浏览器待解析集（url 为空、pageUrl 为播放页地址）——走纯 HTTP 解析器取直链，解析成功后把直链写回该集并续播。 */
     @Override
     public boolean resolveWebEpisode(Flag flag, Episode episode) {
-        if (episode == null || TextUtils.isEmpty(episode.getPageUrl())) return false;
+        if (episode == null) return false;
+        // bika 切集 v7：封口只认 pageUrl 本身直链（旧表）——清 pageUrl 后直放本集直链；
+        // 集 url 直链但 pageUrl 是播放页（gz360/MacCMS/kankanya/KVS）不封口，原路重解析。
+        String directStream = pageDirectBrowserStream(episode);
+        if (!directStream.isEmpty()) {
+            episode.setUrl(directStream);
+            episode.setPageUrl("");
+            hideProgress();
+            mVod.playResolvedEpisode(episode);
+            return true;
+        }
+        if (TextUtils.isEmpty(episode.getPageUrl())) return false;
         // push v18 (c)：无 href 按钮式选集（探针带 data-id，如 gaze）不走 HTTP 解析器——
         // 解析器对这类集四层全败；改走后台栈里的现有浏览器点按钮、站方自己解流、嗅探抓回。
         // 只对 url 为空且带 data-id 的集启用，其余站（MacCMS/子页/MissAV/hsck/NB/P站/奇优/枫叶）
         // 一律走原路、不动。浏览器已关/点按失败/15 秒超时回落现有 toast。
-        if (TextUtils.isEmpty(episode.getUrl()) && !TextUtils.isEmpty(episode.getBrowserEpId())) {
+        if (TextUtils.isEmpty(episode.getUrl()) && !TextUtils.isEmpty(episode.getBrowserEpId()) && !isBrowserDirectStream(episode.getPageUrl())) {
             showProgress();
             Notify.show(getString(R.string.browser_resolving_episode, episode.getName()));
             WebPlayActivity.BrowserResolveCallback cb = new WebPlayActivity.BrowserResolveCallback() {
@@ -1895,7 +2004,18 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     /** push v5：过期流报错恢复——重取新鲜流（纯 HTTP 解析器），取到后重选该集续播（控制器用报错时捕获的位置续播）；取失败回落正常报错路（mVod.playbackError 再进时守卫已置位，直接 reset + showError + fallback，不再重取）。恢复中用户已切走别的集时不回切（isSelected 守卫）。 */
     @Override
     public boolean resolveWebEpisodeForErrorRecovery(Flag flag, Episode episode, String errorMsg) {
-        if (episode == null || TextUtils.isEmpty(episode.getPageUrl())) return false;
+        if (episode == null) return false;
+        // bika 切集 v7：旧表 pageUrl=直链 / 新表 pageUrl 空+集 url 直链，报错只重放本集直链
+        // （站方 302 偶发失败可重试成功，控制器守卫一次）；pageUrl 是播放页时原路重解析。
+        String directStream = errorRecoveryDirectStream(episode);
+        if (!directStream.isEmpty()) {
+            episode.setUrl(directStream);
+            episode.setPageUrl("");
+            hideProgress();
+            mVod.selectEpisode(episode);
+            return true;
+        }
+        if (TextUtils.isEmpty(episode.getPageUrl())) return false;
         showProgress();
         Notify.show(getString(R.string.browser_resolving_episode, episode.getName()));
         HttpEpisodeResolver.resolveFresh(this, episode.getPageUrl(), getIntent().getStringExtra("browserOrigin"), getIntent().getStringExtra("browserVid"), new HttpEpisodeResolver.Callback() {
@@ -2041,6 +2161,73 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         return 0;
     }
 
+
+    /** bika 切集修（2026-12-13）：探针集表里 ep.url 本身就是直链流（嵌入直链表/子页合成线，
+     * 无 ep.stream 字段、url 不是播放页）——落地须把直链预挂到集 url，切集直放；
+     * 旧落地只认 ep.stream，非当前集 url 留空、直链只记 pageUrl，又因集带 musenid id
+     * 被 resolveWebEpisode 劫去后台浏览器点按钮解流（HttpEpisodeResolver 的直链快路径走不到），
+     * 点按/探针 cur 默认第1集交付门下切集恒回第一集。判据与探针 isStreamUrl 同类：
+     * http(s) 且流后缀在路径段或 query 编码引号前（.mp4%22 形）。 */
+    /** bika 切集 v7（P1-2 收窄）：封口只认 pageUrl 本身是直链（旧表 pageUrl=直链形）时返回直链，
+     * 否则空。集 url 是直链但 pageUrl 是真播放页时不封口——gz360（stream 预挂+播放页）、
+     * 已解析的 MacCMS/kankanya、KVS、单片集探活失败/报错须按播放页重解析取新鲜流，
+     * 清 pageUrl 重放旧/过期直链会把会话堵死。pageUrl=直链形没有播放页可解析：控制器探活
+     * 失败再进 resolveWebEpisode 把直链当播放页走 HTTP 四层/后台浏览器，旧集在等待期继续播，
+     * 设备上表现为切集仍是第一集，故这类集清 pageUrl 直放本集直链。返回值优先集 url 直链
+     * （本集已解析流），集 url 非直链时用 pageUrl 直链本身。 */
+    private static String pageDirectBrowserStream(Episode episode) {
+        if (episode == null || !isBrowserDirectStream(episode.getPageUrl())) return "";
+        return isBrowserDirectStream(episode.getUrl()) ? episode.getUrl() : episode.getPageUrl();
+    }
+
+    /** bika 切集 v7（P1-2/P1-3）：报错恢复的直放判据——旧表 pageUrl=直链形，或新表
+     * pageUrl 已清空但集 url 本身是直链（落地清 pageUrl 直放、无播放页可重解析）时返回
+     * 本集直链重放一次（站方 302 偶发失败可重试，控制器守卫仍只一次）。pageUrl 是真
+     * 播放页时返回空，集 url 即使已是直链也走原路按播放页重解析取新鲜流，不重放旧链。 */
+    private static String errorRecoveryDirectStream(Episode episode) {
+        if (episode == null) return "";
+        String pageStream = pageDirectBrowserStream(episode);
+        if (!pageStream.isEmpty()) return pageStream;
+        if (TextUtils.isEmpty(episode.getPageUrl()) && isBrowserDirectStream(episode.getUrl())) return episode.getUrl();
+        return "";
+    }
+
+    /** bika v8：假直链——流后缀只在 query 的 URL 编码路径里（如签名接口
+     * /api/cdn/sign?path=%2Fcdn%2Fvideo%2F…%2Fxxx.m3u8，取回是 JSON 不是清单）。
+     * 路径段本身带流后缀的真直链、query 里未编码文件名的（麦田 NB
+     * getM3u8?url=NBY-xxx.m3u8）、disposition 的 .mp4%22 形都不算假直链。 */
+    private static boolean isEncodedPathMediaQuery(String low) {
+        int q = low.indexOf('?');
+        if (q < 0) return false;
+        String path = low.substring(0, q);
+        if (path.endsWith(".m3u8") || path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".ts")
+                || path.endsWith(".flv") || path.endsWith(".mov") || path.endsWith(".webm")
+                || path.endsWith(".m4s") || path.endsWith(".mpd")) return false;
+        // bika v9 P1-2：%2f 与流后缀须在同一 query 参数内（跨参的 referer=%2F..&url=x.m3u8
+        // 是麦田形真直链，不误杀）；后缀须在该参末尾（可带 %22/%27 收尾）。
+        String query = low.substring(q + 1);
+        int hash = query.indexOf('#');
+        if (hash >= 0) query = query.substring(0, hash);
+        for (String param : query.split("&")) {
+            if (!param.contains("%2f")) continue;
+            String v = param;
+            if (v.endsWith("%22") || v.endsWith("%27")) v = v.substring(0, v.length() - 3);
+            for (String sfx : new String[]{".m3u8", ".mp4", ".mkv", ".ts", ".flv", ".mov", ".webm", ".m4s", ".mpd"})
+                if (v.endsWith(sfx)) return true;
+        }
+        return false;
+    }
+    private static boolean isBrowserDirectStream(String url) {
+        if (url == null) return false;
+        String u = url.trim().toLowerCase(java.util.Locale.US);
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return false;
+        // bika v7 scheme 门对齐：内部空白/控制符/反斜杠混淆不算直链（与探针 isStreamUrl、
+        // WPA isPushStreamUrl、控制器 isPushDirectStream 同口径）。
+        if (java.util.regex.Pattern.compile("[\\x00-\\x20\\x7f\\\\]").matcher(u).find()) return false;
+        if (isEncodedPathMediaQuery(u)) return false;
+        return java.util.regex.Pattern.compile("\\.(?:m3u8|mp4|mkv|ts|flv|mov|webm|m4s|mpd)(?:$|[?#&]|%22|%27|\\\"|')").matcher(u).find();
+    }
+
     private int applyBrowserLines(Vod vod, String episodeName) {
         mBrowserLinesApplied = false;
         String json = browserLinesJson();
@@ -2103,8 +2290,8 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                     if (isCurrent) {
                         lineCurrentIndex = list.size();
                         streamPlaced = true;
-                        Episode created = Episode.create(name, stream);
-                        created.setPageUrl(url);
+                        Episode created = Episode.create(name, isBrowserDirectStream(stream) ? stream : (isBrowserDirectStream(url) ? url : stream));
+                        created.setPageUrl(isBrowserDirectStream(url) ? "" : url);
                         created.setBrowserEpId(ep.optString("id"));
                         created.setBrowserEpPath(ep.optString("path"));
                         list.add(created);
@@ -2112,8 +2299,11 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                         // gz360 v2：探针给了该集直链（stream，http）且 url 是该集页面地址时，预挂直链——点开走 push v4 探活，
                         // 活着直放；死了走 resolveWebEpisode 按页面地址重解析（HTTP → 后台浏览器 v19/v15 e1 原路）。无 stream 照旧留空。
                         String preStream = ep.optString("stream");
+                        // bika v9 P1-3：ep.stream 假直链（签名接口形）不预挂，退 ep.url 直链。
+                        if (!isBrowserDirectStream(preStream) && isBrowserDirectStream(url)) preStream = url;
+                        else if (!isBrowserDirectStream(preStream)) preStream = "";
                         Episode created = Episode.create(name, preStream.startsWith("http") ? preStream : "");
-                        created.setPageUrl(url);
+                        created.setPageUrl(isBrowserDirectStream(url) ? "" : url);
                         created.setBrowserEpId(ep.optString("id"));
                         created.setBrowserEpPath(ep.optString("path"));
                         list.add(created);
@@ -2126,7 +2316,9 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                 // 注：isCurrent 只在 oi==0 置位，lineCurrentIndex<0 且 streamPlaced 为假时，
                 // 此处恰好只触发一次（oi==0 无当前集时落在当前线首集；oi==0 的表为空时落在下一条有集的线首集）。
                 if (lineCurrentIndex < 0 && !streamPlaced) {
-                    list.get(0).setUrl(stream);
+                    // bika v9 P1-3：首集已有自有直链时不被推送流覆盖（未知 cur 也不污染第1集）。
+                    if (!isBrowserDirectStream(list.get(0).getUrl())) list.get(0).setUrl(stream);
+                    if (isBrowserDirectStream(list.get(0).getPageUrl())) list.get(0).setPageUrl("");
                     streamPlaced = true;
                 }
                 flagObj.getEpisodes().clear();
@@ -2174,14 +2366,15 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                 if (name.isEmpty() || url.isEmpty()) continue;
                 // 探针按（剧号,线路,集号）打的 cur 标优先，全址相等只作兜底
                 if (obj.optInt("cur", 0) == 1 || url.equals(page)) {
-                    current = Episode.create(name, stream);
-                    current.setPageUrl(url);
+                    current = Episode.create(name, isBrowserDirectStream(stream) ? stream : (isBrowserDirectStream(url) ? url : stream));
+                    current.setPageUrl(isBrowserDirectStream(url) ? "" : url);
                     current.setBrowserEpId(obj.optString("id"));
                     current.setBrowserEpPath(obj.optString("path"));
                     list.add(current);
                 } else {
-                    Episode ep = Episode.create(name, "");
-                    ep.setPageUrl(url);
+                    // bika 切集修：全集表 ep.url 是直链时预挂直链（同 applyBrowserLines），不留空走解流。
+                    Episode ep = Episode.create(name, isBrowserDirectStream(url) ? url : "");
+                    ep.setPageUrl(isBrowserDirectStream(url) ? "" : url);
                     ep.setBrowserEpId(obj.optString("id"));
                     ep.setBrowserEpPath(obj.optString("path"));
                     list.add(ep);
