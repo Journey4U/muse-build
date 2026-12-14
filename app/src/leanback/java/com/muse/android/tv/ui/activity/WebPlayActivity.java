@@ -4935,7 +4935,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         }
     }
 
-    /** 页 URL 集段（nid/episode 等，resolvePageParts 口径）与 curEp 集号相符才算绑集佐证。 */
+    /** 页 URL 集段（nid/episode-N/episode/N 等，resolvePageParts 口径）与 curEp 集号相符才算绑集佐证。 */
     private static boolean declPageEpMatches(String page, String curNorm) {
         try {
             if (page == null || page.isEmpty() || curNorm == null) return false;
@@ -5004,6 +5004,36 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     }
     private boolean declTrialSuppressesReload() {
         return mDeclTrialInFlight && System.currentTimeMillis() - mDeclTrialStartedAt < 12000;
+    }
+
+    // youzidj v15：decl/凭证形实例判定（同 hasDeclCredentialForm 口径，通用结构不认站名）。
+    // 此形切集 grant 种下可慢于 15 秒（实机约 16 秒才见 grant cookie 名），交付窗延到
+    // 45 秒；只延长不缩短既有触发/reload 延期，非 decl 形仍 15 秒不变。
+    private static final long DECL_RESOLVE_TIMEOUT_MS = 45000;
+    private boolean declCredentialFormKnown() {
+        return (mPushDeclMaster != null && !mPushDeclMaster.isEmpty())
+                || !mPushDeclEpByUrl.isEmpty() || !mPushPrevEpDecls.isEmpty();
+    }
+    private long resolveTimeoutMs() {
+        return declCredentialFormKnown() ? DECL_RESOLVE_TIMEOUT_MS : 15000;
+    }
+    // youzidj v15 诊断：decl 分支跳过原因限频一行（同因 10 秒内只记一次），
+    // 只记 epSt/decl 有无/adPlaying/PageDone/同址/身份路，不记 cookie 值/query/地址。
+    private volatile long mDeclSkipLoggedAt = 0;
+    private volatile String mDeclSkipLoggedKey = "";
+    private void logDeclSkip(int epSt, boolean declPresent, boolean pageDone,
+                             boolean sameDecl, boolean identity) {
+        if (!declPresent && !declCredentialFormKnown()) return;
+        String key = epSt + "|" + declPresent + "|" + mPushAdPlaying + "|" + pageDone
+                + "|" + sameDecl + "|" + identity;
+        long now = System.currentTimeMillis();
+        if (key.equals(mDeclSkipLoggedKey) && now - mDeclSkipLoggedAt < 10000) return;
+        mDeclSkipLoggedKey = key;
+        mDeclSkipLoggedAt = now;
+        DebugLogStore.add(LogCategory.PLAY, "WebPlay",
+                "push decl 跳过 epSt=" + epSt + " decl=" + (declPresent ? 1 : 0)
+                        + " ad=" + (mPushAdPlaying ? 1 : 0) + " done=" + (pageDone ? 1 : 0)
+                        + " same=" + (sameDecl ? 1 : 0) + " ident=" + (identity ? 1 : 0), false);
     }
 
     private boolean declGrantReady(String decl, Map<String, String> headers, Runnable onReady) {
@@ -6070,6 +6100,30 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 m = PUSH_ID_DETAIL.matcher(p);
                 if (m.find()) { film = "detail/" + m.group(1); continue; }
             }
+            // youzidj v15：slug 集页集段 /episode-N/、/ep-N/、/episode/N/（path 与 hash 路由
+            // 同口径）认作 nid——此前只认 hash /episode/N，episode-N 页 nid 为空，
+            // declPageEpMatches 绑集佐证与落地身份都认不出集。片身份剥掉集段（季段保留），
+            // 集身份靠 nid 对称绑定；与既有 nid（MacCMS/play/detail 形）冲突记复合身份，
+            // 不忽略不冒充。多集段取末段。
+            String epSegPath = path, epSegFrag = fragPath;
+            String epSegNid = "";
+            for (int pi = 0; pi < 2; pi++) {
+                String p = pi == 0 ? path : fragPath;
+                if (p == null || p.isEmpty()) continue;
+                Matcher em = Pattern.compile("(?i)/(?:episode|ep)(?:-|/)(\\d{1,5})(?:/|$|\\.(?:html?|shtml|php)(?:/|$))").matcher(p);
+                int mStart = -1, mEnd = -1;
+                String mNid = "";
+                while (em.find()) { mStart = em.start(); mEnd = em.end(); mNid = normNum(em.group(1)); }
+                if (mStart < 0) continue;
+                String stripped = (p.substring(0, mStart) + "/" + p.substring(mEnd)).replaceAll("/+", "/").replaceAll("/+$", "");
+                if (pi == 0) epSegPath = stripped; else epSegFrag = stripped;
+                if (epSegNid.isEmpty()) epSegNid = mNid;
+                else if (!mNid.equals(epSegNid) && !epSegNid.endsWith("!" + mNid)) epSegNid = epSegNid + "!" + mNid;
+            }
+            if (!epSegNid.isEmpty()) {
+                if (nid.isEmpty()) nid = epSegNid;
+                else if (!epSegNid.equals(nid) && !nid.endsWith("!" + epSegNid)) nid = nid + "!" + epSegNid;
+            }
             // v8：query 集段与 path 集段冲突不忽略 query——冲突记为复合身份，落地与目标不一致即不背书
             // （/play/100/2/5?episode=6 对目标 nid=5 不再 true；两边同冲突形才相等）。
             String qSid = normNum(queryParam(query, "sid|source|line|playSource"));
@@ -6089,8 +6143,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             if (film.isEmpty()) {
                 Matcher vm = Pattern.compile("(?:^|&)(?:viewkey|vid|videoId|vodId|movieId|id|v)=([A-Za-z0-9_-]+)").matcher(query);
                 String vk = vm.find() ? vm.group(1) : "";
-                film = "path" + (path.isEmpty() ? "/" : path.replaceAll("/+$", ""))
-                        + (fragPath.isEmpty() ? "" : "#" + fragPath.replaceAll("/+$", ""))
+                film = "path" + (epSegPath.isEmpty() ? "/" : epSegPath.replaceAll("/+$", ""))
+                        + (epSegFrag.isEmpty() ? "" : "#" + epSegFrag.replaceAll("/+$", ""))
                         + (vk.isEmpty() ? "" : "?vid=" + vk);
             }
             return new String[]{host, film, sid, nid};
@@ -6222,7 +6276,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mBrowserClickBaselineDecl = mPushDeclMaster == null ? "" : mPushDeclMaster;
         mBrowserClickCandidate = "";
         // push v15 (e1)：与 (c) 同款超时 15 秒（report18 建议值），到时无流即回落 toast。
-        mBrowserClickDeadline = SystemClock.uptimeMillis() + 15000;
+        mBrowserClickDeadline = SystemClock.uptimeMillis() + resolveTimeoutMs(); // youzidj v15：decl/凭证形 45 秒，非 decl 形 15 秒不变
         mBrowserClickReloaded = false;
         mBrowserClickTriggeredAt = 0;
         mBrowserClickStartAt = SystemClock.uptimeMillis();
@@ -6340,7 +6394,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mBrowserClickBaselineDecl = mPushDeclMaster == null ? "" : mPushDeclMaster;
         mBrowserClickCandidate = "";
         // push v14 (c)：超时 15 秒（report16 建议值），到时无流即回落 toast。
-        mBrowserClickDeadline = SystemClock.uptimeMillis() + 15000;
+        mBrowserClickDeadline = SystemClock.uptimeMillis() + resolveTimeoutMs(); // youzidj v15：decl/凭证形 45 秒，非 decl 形 15 秒不变
         mBrowserClickReloaded = false;
         mBrowserClickTriggeredAt = 0;
         mBrowserClickStartAt = SystemClock.uptimeMillis();
@@ -6563,6 +6617,33 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         // 九修：电视此前解流从不 web.onResume，后台页计时器停+媒体暂停+document.hidden，
         // SPA 点集/导航不发取流请求。轮询全程唤醒+静音起播，并周期重探刷新主片。
         wakeBrowserClick();
+        // youzidj v15：同手机——decl/凭证形 seeding 期间加 PUSH_TRIGGER 主动点播
+        // （JS 内 claim 6 秒节流与 FRAME 单点仲裁），静音 guard 由 wake 先装、
+        // FRAME 后评再装；decl 中途出现时交付窗延到起算+45 秒，只延长不缩短。
+        if (declCredentialFormKnown()) {
+            long declDeadline = mBrowserClickStartAt + DECL_RESOLVE_TIMEOUT_MS;
+            if (declDeadline > SystemClock.uptimeMillis())
+                mBrowserClickDeadline = Math.max(mBrowserClickDeadline, declDeadline);
+            // 只在已落地目标页触发（同手机口径），旧页不点当前集/不播旧页。
+            String trigTarget = mBrowserClickPageResolve ? mBrowserClickPage
+                    : pushEpPageUrl(mBrowserClickEpId);
+            boolean trigPageOk = mBrowserClickPageResolve
+                    ? (mBrowserClickLanded && mBrowserClickPageDone
+                            && resolvePageMatches(mPushPageUrl, trigTarget))
+                    : (!trigTarget.isEmpty() && resolvePageMatches(curWebUrl(), trigTarget));
+            try {
+                if (trigPageOk) mBinding.web.evaluateJavascript(PUSH_TRIGGER_JS, value -> {
+                    if (seq != mBrowserClickSeq || mBrowserClickCallback == null || value == null) return;
+                    String acted = value.replace("\"", "");
+                    if ((acted.contains("play") || acted.contains("overlay")
+                            || acted.contains("cur") || acted.contains("skip"))
+                            && mBrowserClickTriggeredAt == 0) {
+                        mBrowserClickTriggeredAt = SystemClock.uptimeMillis();
+                        mBrowserClickDeadline = Math.max(mBrowserClickDeadline, mBrowserClickTriggeredAt + 12000);
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
         // kankanya v2/v3：每轮触发 iframe 内点播放（JS 内 6 秒节流），导航集页/点集路由后都覆盖。
         // 触发已点播放时记时刻：api 换流在途不 reload 刷掉、截止从触发起再给 12 秒。
         try {
@@ -6609,10 +6690,15 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             String declR = mPushDeclMaster == null ? "" : mPushDeclMaster;
             boolean sameDeclR = declR.equals(mBrowserClickBaselineDecl)
                     || declR.equals(mBrowserClickBaselineMain) || declR.equals(mBrowserClickBaselineSniff);
+            // youzidj v15 身份路（同下方 freshDecl 口径）：已落地目标页时 epSt=0 不挡。
+            boolean declIdentityR = epStR == 0 && (mBrowserClickPageResolve
+                    ? (mBrowserClickLanded && mBrowserClickPageDone
+                            && resolvePageMatches(mPushPageUrl, mBrowserClickPage))
+                    : (!effTargetR.isEmpty() && resolvePageMatches(curWebUrl(), effTargetR)));
             boolean freshDeclR = !declR.isEmpty()
                     && (sameDeclR
-                        ? (epStR == 3 || (epStR == 1 && (!mBrowserClickPageResolve || (mBrowserClickLanded && mBrowserClickPageDone))))
-                        : (epStR == 3 || epStR == 1 || epStR == 2))
+                        ? (epStR == 3 || declIdentityR || (epStR == 1 && (!mBrowserClickPageResolve || (mBrowserClickLanded && mBrowserClickPageDone))))
+                        : (epStR == 3 || epStR == 1 || epStR == 2 || declIdentityR))
                     && hasPushDeclMaster()
                     && (!mBrowserClickPageResolve || mBrowserClickLanded);
             // youzidj v11：decl 未过 grant 试取不挡 reload（刷新正是种 grant 的一步）；
@@ -6690,22 +6776,41 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         // 集页模式另须落地加载完；异址强/弱/不可识别，epSt=-1 不交付），旧片/广告 decl 不交付。
         String decl = mPushDeclMaster == null ? "" : mPushDeclMaster;
         boolean sameDecl = decl.equals(mBrowserClickBaselineDecl) || decl.equals(mBrowserClickBaselineMain) || decl.equals(mBrowserClickBaselineSniff);
+        // youzidj v15 身份路（同手机）：目标页已落地（集页模式 Landed+PageDone 且
+        // 当前页 identity 与目标页一致；点集模式当前页 identity 与目标集页一致）时
+        // epSt=0（curEpName 空/探针无当前集）不再挡试取/交付，同址 decl 亦然；
+        // grant 试取 200 仍是硬门，宁等不播错集。
+        boolean declIdentity = epSt == 0 && (mBrowserClickPageResolve
+                ? (mBrowserClickLanded && mBrowserClickPageDone
+                        && resolvePageMatches(mPushPageUrl, mBrowserClickPage))
+                : (!effTargetPage0.isEmpty() && resolvePageMatches(curWebUrl(), effTargetPage0)));
         boolean freshDecl = !decl.isEmpty()
                 && (sameDecl
-                    ? (epSt == 3 || (epSt == 1 && (!mBrowserClickPageResolve || (mBrowserClickLanded && mBrowserClickPageDone))))
-                    : (epSt == 3 || epSt == 1 || epSt == 2))
+                    ? (epSt == 3 || declIdentity || (epSt == 1 && (!mBrowserClickPageResolve || (mBrowserClickLanded && mBrowserClickPageDone))))
+                    : (epSt == 3 || epSt == 1 || epSt == 2 || declIdentity))
                 && hasPushDeclMaster();
         // youzidj v11 P1-3：decl 候选须 grant 试取 200 才可交付（同手机）；
         // 403 继续 seeding，cookie 变化/轮询重试，就绪回调立即重跑本轮判定
         // 自动交付。试取不结论且已触发、临近超时才兜底。广告期不交付 decl。
+        // youzidj v15：试取在 decl 出现后即跑（epSt=-1 明说不符、集页未落地除外），
+        // 不等强匹配/freshDecl；试通只暖缓存，交付仍须 freshDecl+非广告期，
+        // 就绪回调重跑本轮判定复核身份，不交付旧集。
         boolean declReady = false;
-        if (freshDecl && !mPushAdPlaying) {
-            declReady = declGrantReady(decl, validatedPushHeaders(decl), () -> {
+        if (!decl.isEmpty() && epSt != -1 && hasPushDeclMaster()
+                && (!mBrowserClickPageResolve || mBrowserClickLanded)) {
+            boolean declTrialReady = declGrantReady(decl, validatedPushHeaders(decl), () -> {
                 if (seq == mBrowserClickSeq && mBrowserClickCallback != null
                         && mBinding != null && mBinding.web != null) pollBrowserEpisodeClick(seq);
             });
-            if (!declReady && declTrialInconclusive() && mBrowserClickTriggeredAt > 0
-                    && elapsedMs > 10000 && (!mBrowserClickPageResolve || mBrowserClickPageDone)) declReady = true;
+            if (freshDecl && !mPushAdPlaying) {
+                declReady = declTrialReady;
+                if (!declReady && declTrialInconclusive() && mBrowserClickTriggeredAt > 0
+                        && elapsedMs > 10000 && (!mBrowserClickPageResolve || mBrowserClickPageDone)) declReady = true;
+            } else {
+                logDeclSkip(epSt, true, mBrowserClickPageDone, sameDecl, declIdentity);
+            }
+        } else {
+            logDeclSkip(epSt, !decl.isEmpty(), mBrowserClickPageDone, sameDecl, declIdentity);
         }
         boolean pageDeclOk = mBrowserClickPageResolve && freshDecl && declReady;
         if (mBrowserClickPageResolve && mBrowserClickLanded && !pageMainOk && freshSniff) {
@@ -6726,6 +6831,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                     if (cand.equals(decl) && probeLinesObj0 != null) {
                         bindDeclEp(decl, resolveEpNameNorm(probeLinesObj0.optString("curEpName", "")));
                         mPushDeclTrust = 1;
+                        DebugLogStore.add(LogCategory.PLAY, "WebPlay",
+                                "push decl 交付 ep=" + resolveEpNameNorm(probeLinesObj0.optString("curEpName", "")), false);
                     }
                     offerPushHeaderSets(cand, cand.equals(decl));
                     finishBrowserEpisodeClick(seq, true, cand, validatedPushHeaders(cand));
