@@ -727,6 +727,25 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         player().replay(position);
     }
 
+    // youzidj v18：推送切集交付后确保自动播放——后台浏览器曾抢音频焦点把播放器
+    // 暂停在播放图标态；起播后 0.9/2.6 秒复核，未在播且仍是本单则补 play()。
+    // 只对推送源、seq 守卫防旧单误触新集；用户此后手动暂停不受影响（窗口外）。
+    private void ensurePushAutoPlay(int seq) {
+        if (!SiteApi.PUSH.equals(getKey())) return;
+        Runnable r = () -> {
+            if (seq != mWebResolveSeq || isHostFinishing()) return;
+            try {
+                if (!player().isEmpty() && !player().isPlaying() && !isEnded()) controller().play();
+            } catch (Throwable ignored) {
+            }
+        };
+        try {
+            mBinding.getRoot().postDelayed(r, 900);
+            mBinding.getRoot().postDelayed(r, 2600);
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public void startPlayback(Result result, boolean useParse, long startPositionMs, MediaMetadata metadata) {
         String url = result.getUrl().v();
@@ -810,7 +829,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                     public void onFailed() {
                         if (isHostFinishing() || seq != mWebResolveSeq) return;
                         mWebSniffPage = page;
-                        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                     }
                 });
                 return;
@@ -840,7 +859,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                                     if (result.getHeader().isEmpty()) result.setHeader(new LinkedHashMap<>(headers));
                                     else result.getHeader().putAll(headers);
                                 }
-                                startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                                startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                             }
 
                             @Override
@@ -859,18 +878,18 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                                             if (result.getHeader().isEmpty()) result.setHeader(new LinkedHashMap<>(headers));
                                             else result.getHeader().putAll(headers);
                                         }
-                                        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                                        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                                     }
                                     @Override
                                     public void onFailed() {
                                         if (isHostFinishing() || seq != mWebResolveSeq) return;
                                         applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
-                                        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                                        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                                     }
                                 });
                                 if (!requested) {
                                     applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
-                                    startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                                    startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                                 }
                             }
                         });
@@ -878,11 +897,11 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                     }
                     if (!TextUtils.isEmpty(upgraded) && !upgraded.equals(url)) result.setUrl(upgraded);
                     applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
-                    startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                    startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                 });
                 return;
             }
-            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
         }
     }
 
@@ -1048,7 +1067,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
     private void startWebMultiRes(Result result, boolean useParse, long startPositionMs, MediaMetadata metadata, int seq) {
         String u = result.getUrl().v();
         if (u == null || !(u.startsWith("http://") || u.startsWith("https://"))) {
-            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
             return;
         }
         showProgress();
@@ -1056,7 +1075,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
             if (isHostFinishing() || seq != mWebResolveSeq) return;
             if (!TextUtils.isEmpty(upgraded) && !upgraded.equals(u)) result.setUrl(upgraded);
             applyPushHeaders(result, PushMultiRes.chosenHeaders(u));
-            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
         });
     }
 
