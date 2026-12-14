@@ -351,8 +351,7 @@ public class HttpEpisodeResolver {
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("Referer", parentUrl);
         headers.put("User-Agent", nativeUa());
-        String cookie = getCookie(subUrl);
-        if (TextUtils.isEmpty(cookie)) cookie = getCookie(parentUrl);
+        String cookie = targetCookie(subUrl, parentUrl);
         if (!TextUtils.isEmpty(cookie)) headers.put("Cookie", cookie);
         return headers;
     }
@@ -1086,7 +1085,7 @@ public class HttpEpisodeResolver {
     /** GET：应用层拦截器 ProxyRedirectInterceptor 已先跟随 3xx，最终 URL 以 res.request().url() 为准；单次请求 9 秒超时；返回最终状态码与正文。 */
     private HttpResult get(String url, Map<String, String> headers) {
         String cur = url;
-        Map<String, String> curHeaders = headers;
+        Map<String, String> curHeaders = strictCookieHeaders(url, headers);
         for (int i = 0; i <= MAX_REDIRECTS; i++) {
             Request.Builder rb = new Request.Builder().url(cur);
             if (curHeaders != null) for (Map.Entry<String, String> e : curHeaders.entrySet()) {
@@ -1191,7 +1190,7 @@ public class HttpEpisodeResolver {
     /** HEAD：手动跟随 3xx，返回最终状态码；异常/超时返回 -1。 */
     private int head(String url, Map<String, String> headers) {
         String cur = url;
-        Map<String, String> curHeaders = headers;
+        Map<String, String> curHeaders = strictCookieHeaders(url, headers);
         for (int i = 0; i <= MAX_REDIRECTS; i++) {
             Request.Builder rb = new Request.Builder().url(cur);
             if (curHeaders != null) for (Map.Entry<String, String> e : curHeaders.entrySet()) {
@@ -1215,11 +1214,41 @@ public class HttpEpisodeResolver {
         return -1;
     }
 
+    // youzidj v10 P1：get/head 首跳同 probe 口径——旧 Cookie 一律剥离，只带
+    // targetCookie 严门合并结果（为空不带）；跨站 iframe/parse 前缀/playerconfig
+    // 外链首跳不外送页面登录态，已点播 grant 在严门结果内同带。取 cookie 异常
+    // 时 fail-closed：宁可不带，不回落旧头。
+    private Map<String, String> strictCookieHeaders(String url, Map<String, String> headers) {
+        Map<String, String> h2 = new LinkedHashMap<>();
+        if (headers != null) h2.putAll(headers);
+        java.util.Iterator<Map.Entry<String, String>> it = h2.entrySet().iterator();
+        while (it.hasNext()) { Map.Entry<String, String> e = it.next();
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase("Cookie")) it.remove(); }
+        try {
+            String ck = targetCookie(url, pageUrl);
+            if (!TextUtils.isEmpty(ck)) h2.put("Cookie", ck);
+        } catch (Throwable ignored) {}
+        return h2;
+    }
+
     /**
      * 探活（fuzi probe 结论重写）：m3u8 走 GET + #EXTM3U 校验（清单只有几 KB）；
      * 其余媒体先 HEAD，HEAD 不支持再退 Range GET（bytes=0-0）；m3u8 绝不能带 Range。
      */
     private boolean probe(String url, Map<String, String> headers) {
+        // youzidj v8 P2-4：探活带目标祖先 cookie（grant），页面 cookie 严格同站才合并。
+        try {
+            // youzidj v9 P1-3：探活旧 Cookie 一律剥离（各层 pageHeaders 带入的页面登录态不外送
+            // 跨站流），只带 targetCookie 严门合并结果；为空不带。已点播 grant 在严门内同带。
+            String ck = targetCookie(url, pageUrl);
+            Map<String, String> h2 = new LinkedHashMap<>();
+            if (headers != null) h2.putAll(headers);
+            java.util.Iterator<Map.Entry<String, String>> it = h2.entrySet().iterator();
+            while (it.hasNext()) { Map.Entry<String, String> e = it.next();
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase("Cookie")) it.remove(); }
+            if (!TextUtils.isEmpty(ck)) h2.put("Cookie", ck);
+            headers = h2;
+        } catch (Throwable ignored) {}
         if (TextUtils.isEmpty(url) || !url.startsWith("http")) return false;
         if (isM3u8(url)) {
             HttpResult res = get(url, headers);
@@ -1286,7 +1315,7 @@ public class HttpEpisodeResolver {
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("Referer", url);
         headers.put("User-Agent", nativeUa());
-        String cookie = getCookie(url);
+        String cookie = cookieAncestors(url);
         if (!TextUtils.isEmpty(cookie)) headers.put("Cookie", cookie);
         return headers;
     }
@@ -1303,10 +1332,89 @@ public class HttpEpisodeResolver {
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("Referer", pageUrl);
         headers.put("User-Agent", nativeUa());
-        String cookie = getCookie(streamUrl);
-        if (TextUtils.isEmpty(cookie)) cookie = getCookie(pageUrl);
+        String cookie = targetCookie(streamUrl, pageUrl);
         if (!TextUtils.isEmpty(cookie)) headers.put("Cookie", cookie);
         return headers;
+    }
+
+
+    // youzidj v8 P2-4：抽取/探活 cookie 走路径祖先并集（grant Path 限定在声明 master 路径下，
+    // 页路径取不到）；页面 cookie 只在与目标严格同站时合并，跨站/异租户不外送登录态。
+    private static String cookieAncestors(String url) {
+        String merged = null;
+        try {
+            java.net.URI u = new java.net.URI(url);
+            if (u.getScheme() == null || u.getHost() == null) return getCookie(url);
+            String origin = u.getScheme() + "://" + u.getHost() + (u.getPort() > 0 ? ":" + u.getPort() : "");
+            java.util.List<String> paths = new java.util.ArrayList<>();
+            paths.add("/");
+            StringBuilder cur = new StringBuilder();
+            int depth = 0;
+            for (String seg : (u.getPath() == null ? "/" : u.getPath()).split("/")) {
+                if (seg.isEmpty()) continue;
+                if (++depth > 16) break;
+                cur.append("/").append(seg);
+                paths.add(cur + "/");
+            }
+            paths.add(url);
+            for (String pth : paths) {
+                String ck = getCookie(pth.startsWith("http") ? pth : origin + pth);
+                if (!TextUtils.isEmpty(ck)) merged = mergeCookies(merged, ck);
+            }
+        } catch (Throwable ignored) {
+        }
+        return merged;
+    }
+
+    private static String mergeCookies(String base, String override) {
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        for (String src : new String[]{base, override}) {
+            if (src == null) continue;
+            for (String part : src.split(";")) {
+                String p = part.trim();
+                int eq = p.indexOf('=');
+                if (eq <= 0) continue;
+                map.put(p.substring(0, eq).trim(), p);
+            }
+        }
+        return String.join("; ", map.values());
+    }
+
+    private static boolean strictCookieSite(String a, String b) {
+        if (a == null || b == null) return false;
+        a = a.toLowerCase(java.util.Locale.US); b = b.toLowerCase(java.util.Locale.US);
+        if (a.equals(b)) return true;
+        if (a.matches("\\d+\\.\\d+\\.\\d+\\.\\d+") || b.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")
+                || a.contains(":") || b.contains(":")) return false;
+        return strictRegistrable(a).equals(strictRegistrable(b));
+    }
+
+    private static String strictRegistrable(String host) {
+        String[] p = host.split("\\.");
+        if (p.length < 2) return host;
+        String last2 = p[p.length - 2] + "." + p[p.length - 1];
+        if (host.endsWith(".s3.amazonaws.com") && p.length >= 4)
+            return p[p.length - 4] + ".s3.amazonaws.com";
+        boolean multi = ("github.io,gitlab.io,appspot.com,amazonaws.com,"
+                + "herokuapp.com,netlify.app,vercel.app,blogspot.com,wordpress.com,"
+                + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg").contains(last2)
+                || host.endsWith(".s3.amazonaws.com") || host.equals("s3.amazonaws.com")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"));
+        if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
+        return last2;
+    }
+
+    /** 目标地址的 cookie：目标祖先并集 +（严格同站才合并页面祖先并集）。 */
+    private String targetCookie(String targetUrl, String pageUrl) {
+        String ck = cookieAncestors(targetUrl);
+        try {
+            String th = new java.net.URI(targetUrl).getHost();
+            String ph = TextUtils.isEmpty(pageUrl) ? null : new java.net.URI(pageUrl).getHost();
+            if (strictCookieSite(th, ph)) ck = mergeCookies(cookieAncestors(pageUrl), ck);
+        } catch (Throwable ignored) {
+        }
+        return ck;
     }
 
     private static String getCookie(String url) {

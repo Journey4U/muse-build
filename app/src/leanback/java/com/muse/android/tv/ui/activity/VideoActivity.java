@@ -846,9 +846,32 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                             @Override
                             public void onFailed() {
                                 if (isHostFinishing() || seq != mWebResolveSeq) return;
-                                PushMultiRes.note("推送落地：播放页现解失败，照原地址播放");
-                                applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
-                                startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                                // youzidj v8 P2-5：未点播集无 grant 改后台浏览器点播种 grant 后 decl 交付。
+                                PushMultiRes.note("推送落地：播放页现解失败，改后台浏览器点播现解");
+                                String epName = mVod != null && mVod.currentEpisode() != null ? mVod.currentEpisode().getName() : "";
+                                boolean requested = WebPlayActivity.requestBrowserPageResolve(stalePage, epName, new WebPlayActivity.BrowserEpisodeCallback() {
+                                    @Override
+                                    public void onResolved(String stream, Map<String, String> headers) {
+                                        if (isHostFinishing() || seq != mWebResolveSeq) return;
+                                        result.setUrl(stream);
+                                        headers = withFreshWebCookie(headers, stream, stalePage);
+                                        if (headers != null && !headers.isEmpty()) {
+                                            if (result.getHeader().isEmpty()) result.setHeader(new LinkedHashMap<>(headers));
+                                            else result.getHeader().putAll(headers);
+                                        }
+                                        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                                    }
+                                    @Override
+                                    public void onFailed() {
+                                        if (isHostFinishing() || seq != mWebResolveSeq) return;
+                                        applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                                        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                                    }
+                                });
+                                if (!requested) {
+                                    applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                                    startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                                }
                             }
                         });
                         return;
@@ -907,18 +930,14 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
             boolean related = strictWebCookieSite(sh, ph);
             String fresh = related && !TextUtils.isEmpty(pageCk)
                     ? mergeWebCookieStrings(pageCk, streamCk) : streamCk;
-            if (!TextUtils.isEmpty(fresh)) {
-                String old = null;
-                Iterator<Map.Entry<String, String>> it = out.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<String, String> e = it.next();
-                    if (e.getKey() != null && e.getKey().equalsIgnoreCase("Cookie")) {
-                        old = e.getValue();
-                        it.remove();
-                    }
-                }
-                out.put("Cookie", TextUtils.isEmpty(old) ? fresh : mergeWebCookieStrings(old, fresh));
+            // youzidj v9 P1-3：旧 Cookie 一律剥离，只带严门合并结果（跨站/异租户不外送页面登录态；
+            // 已点播 grant 在严门结果内同带）。fresh 为空则不带 Cookie，不回落旧头。
+            Iterator<Map.Entry<String, String>> it = out.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, String> e = it.next();
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase("Cookie")) it.remove();
             }
+            if (!TextUtils.isEmpty(fresh)) out.put("Cookie", fresh);
         } catch (Throwable ignored) {
         }
         return out;
@@ -1158,10 +1177,30 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
 
             @Override
             public void onFailed() {
-                hideProgress();
                 if (isHostFinishing()) return;
-                Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
-                mVod.playbackError(errorMsg);
+                // youzidj v8 P2-5：报错恢复 HTTP 现解失败改后台浏览器点播种 grant 再交付。
+                boolean requested = WebPlayActivity.requestBrowserPageResolve(episode.getPageUrl(), episode.getName(), new WebPlayActivity.BrowserEpisodeCallback() {
+                    @Override
+                    public void onResolved(String url, Map<String, String> headers) {
+                        hideProgress();
+                        if (isHostFinishing() || !episode.isSelected()) return;
+                        mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
+                        episode.setUrl(url);
+                        mVod.selectEpisode(episode);
+                    }
+                    @Override
+                    public void onFailed() {
+                        hideProgress();
+                        if (isHostFinishing()) return;
+                        Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                        mVod.playbackError(errorMsg);
+                    }
+                });
+                if (!requested) {
+                    hideProgress();
+                    Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                    mVod.playbackError(errorMsg);
+                }
             }
         });
         return true;
@@ -1352,8 +1391,9 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         if (java.util.regex.Pattern.compile("[\\x00-\\x20\\x7f\\\\]").matcher(u).find()) return false;
         if (isEncodedPathMediaQuery(u)) return false;
         // youzidj v5：init/编号分片/.m4s 段不是可播直链（与 WPA isPushStreamUrl 同口径）。
-        { String pth = u.split("[?#]")[0]; String bn = pth.substring(pth.lastIndexOf('/') + 1);
-          if (bn.matches("init([._-].*)?\\.(mp4|m4s|m4v)") || bn.matches("(seg|segment|chunk|frag|fragment|part)[-_]?[0-9]+\\.(mp4|m4s)") || bn.endsWith(".m4s")) return false; }
+        { String pth = u.split("[?#]")[0].replaceAll("/+$", ""); String bn = pth.substring(pth.lastIndexOf('/') + 1).replaceAll("%(22|27)$", "");
+          try { bn = java.net.URLDecoder.decode(bn, "UTF-8"); } catch (Throwable ignored) {}
+          if (bn.matches("((.*[-_])?init([0-9]+p?|[._-].*)?|(seg|segment|chunk|frag|fragment|part)[._-]?[0-9]+([._-].*)?)\\.(mp4|m4s|m4v|ts|webm|mkv|mov|flv)") || bn.endsWith(".m4s")) return false; }
         return java.util.regex.Pattern.compile("\\.(?:m3u8|mp4|mkv|ts|flv|mov|webm|m4s|mpd)(?:$|[?#&]|%22|%27|\\\"|')").matcher(u).find();
     }
 

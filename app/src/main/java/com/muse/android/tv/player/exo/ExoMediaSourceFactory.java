@@ -81,7 +81,28 @@ public class ExoMediaSourceFactory implements MediaSource.Factory {
     static DataSource.Factory createUpstreamDataSourceFactory(Map<String, String> headers) {
         HttpDataSource.Factory factory = new OkHttpDataSource.Factory(OkHttp.player());
         factory.setDefaultRequestProperties(headers);
-        return new DefaultDataSource.Factory(App.get(), factory);
+        DataSource.Factory upstream = factory;
+        // youzidj v9 P1-4：预加载路（ExoDiskPreload 经此建源）同装 per-host 过滤——
+        // 头里有 Cookie/Authorization 时跨注册域分片剥离；清单 host 未知，首请求
+        // （预加载清单）host 学习为允许域，Referer host 亦允许。无 cookie 源不装。
+        boolean hasCookie = false;
+        String refererHost = null;
+        if (headers != null) for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() == null) continue;
+            if (e.getKey().equalsIgnoreCase("Cookie") || e.getKey().equalsIgnoreCase("Authorization")) hasCookie = true;
+            if (e.getKey().equalsIgnoreCase("Referer") && e.getValue() != null) {
+                try { refererHost = android.net.Uri.parse(e.getValue()).getHost(); } catch (Throwable ignored) {}
+            }
+        }
+        if (hasCookie) {
+            Map<String, String> stripped = new HashMap<>(headers);
+            stripped.keySet().removeIf(k -> k != null && (k.equalsIgnoreCase("Cookie")
+                    || k.equalsIgnoreCase("Authorization") || k.equalsIgnoreCase("Proxy-Authorization")));
+            HttpDataSource.Factory noCookieFactory = new OkHttpDataSource.Factory(OkHttp.player());
+            noCookieFactory.setDefaultRequestProperties(stripped);
+            upstream = new CookieHostDataSource.Factory(factory, noCookieFactory, null, refererHost);
+        }
+        return new DefaultDataSource.Factory(App.get(), upstream);
     }
 
     static synchronized Cache getCache() {
@@ -129,11 +150,32 @@ public class ExoMediaSourceFactory implements MediaSource.Factory {
         HttpDataSource.Factory httpFactory = new OkHttpDataSource.Factory(OkHttp.player());
         httpFactory.setDefaultRequestProperties(headers);
         DataSource.Factory upstream = httpFactory;
+        // youzidj v8 P2-6：头里有 Cookie/Authorization 时按分片 host 过滤（跨注册域剥离）。
+        boolean hasCookie = false;
+        Map<String, String> cookieStripped = null;
+        String refererHost = null;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() == null) continue;
+            if (e.getKey().equalsIgnoreCase("Cookie") || e.getKey().equalsIgnoreCase("Authorization")) hasCookie = true;
+            if (e.getKey().equalsIgnoreCase("Referer") && e.getValue() != null) {
+                try { refererHost = android.net.Uri.parse(e.getValue()).getHost(); } catch (Throwable ignored) {}
+            }
+        }
+        if (hasCookie && mediaItem.localConfiguration != null) {
+            Map<String, String> stripped = new HashMap<>(headers);
+            cookieStripped = stripped;
+            stripped.keySet().removeIf(k -> k != null && (k.equalsIgnoreCase("Cookie")
+                    || k.equalsIgnoreCase("Authorization") || k.equalsIgnoreCase("Proxy-Authorization")));
+            HttpDataSource.Factory noCookieFactory = new OkHttpDataSource.Factory(OkHttp.player());
+            noCookieFactory.setDefaultRequestProperties(stripped);
+            String manifestHost = mediaItem.localConfiguration.uri.getHost();
+            upstream = new CookieHostDataSource.Factory(httpFactory, noCookieFactory, manifestHost, refererHost);
+        }
         if (nbHost != null) {
             // 2026-11-30 v72：NB 分片来源规则——同主机带 Referer、跨主机去 Referer（只限 NB getM3u8）。
             HttpDataSource.Factory noRefererFactory = new OkHttpDataSource.Factory(OkHttp.player());
-            noRefererFactory.setDefaultRequestProperties(NbReferer.withoutReferer(headers));
-            upstream = new NbRefererDataSource.Factory(httpFactory, noRefererFactory, nbHost);
+            noRefererFactory.setDefaultRequestProperties(NbReferer.withoutReferer(cookieStripped != null ? cookieStripped : headers));
+            upstream = new NbRefererDataSource.Factory(upstream, noRefererFactory, nbHost);
             SpiderDebug.log(LogCategory.PLAY, "NbReferer", "NB 分片来源规则启用（Exo）：清单主机 %s 保留 Referer，跨主机分片去掉 Referer", nbHost);
         }
         DataSource.Factory dataSourceFactory = createCachedDataSourceFactory(upstream);
