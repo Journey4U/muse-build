@@ -3373,7 +3373,6 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 if (!TextUtils.isEmpty(ua)) fresh.put("User-Agent", ua);
             }
             fresh = withFreshPushCookie(fresh, stream);
-            sets.add(fresh);
             if (raw != null && !raw.isEmpty()) {
                 Map<String, String> rawSet = new LinkedHashMap<>(raw);
                 // 十修：原样嗅头那套也补 UA——候选头全无 UA 时只认 UA 的 CDN 全试 403。
@@ -3387,9 +3386,12 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 String ph2 = null;
                 try { sh2 = Uri.parse(stream).getHost(); } catch (Throwable ignored) {}
                 try { ph2 = TextUtils.isEmpty(mPushPageUrl) ? null : Uri.parse(mPushPageUrl).getHost(); } catch (Throwable ignored) {}
-                if (sh2 != null && ph2 != null && !sameSite(sh2, ph2)) rawSet = withFreshPushCookie(rawSet, stream);
-                pushHdrAddUnique(sets, rawSet);
+                if (sh2 != null && ph2 != null && !strictCookieSite(sh2, ph2)) rawSet = withFreshPushCookie(rawSet, stream);
+                // youzidj v3（审计 P1-3）：raw 嗅头优先——既有站选中头语义与基线一致；
+                // 声明流 raw 为空/旧 cookie 403 时新鲜套随后试中，修复不靠换序。
+                sets.add(rawSet);
             }
+            pushHdrAddUnique(sets, fresh);
             Map<String, String> none = new LinkedHashMap<>(fresh);
             pushHdrRemove(none, "Referer");
             pushHdrAddUnique(sets, none);
@@ -3419,7 +3421,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             String ph = null;
             try { sh = Uri.parse(src).getHost(); } catch (Throwable ignored) {}
             try { ph = TextUtils.isEmpty(mPushPageUrl) ? null : Uri.parse(mPushPageUrl).getHost(); } catch (Throwable ignored) {}
-            boolean crossSite = sh != null && ph != null && !sameSite(sh, ph);
+            boolean crossSite = sh != null && ph != null && !strictCookieSite(sh, ph);
             if (crossSite) {
                 pushHdrRemove(out, "Cookie");
                 if (!TextUtils.isEmpty(fresh)) out.put("Cookie", fresh);
@@ -3428,6 +3430,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 pushHdrRemove(out, "Cookie");
                 out.put("Cookie", TextUtils.isEmpty(old) ? fresh : mergeCookieStrings(old, fresh));
             }
+            DebugLogStore.add(LogCategory.PLAY, "WebPlay", "youzidj v3 推送头 cookie 名=" + cookieNames(pushHdrGet(out, "Cookie"))
+                    + " 流host=" + sh + " 页host=" + ph + " 跨站=" + crossSite, false);
         } catch (Throwable ignored) {
         }
         return out;
@@ -6684,16 +6688,95 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
      * 页面 host + 流 host 两份、按名去重流 host 优先；跨站 CDN 不合并，不把登录态送给无关 host。 */
     private String pushMergedCookie(String streamUrl) {
         try {
-            String streamCk = CookieManager.getInstance().getCookie(streamUrl);
-            String pageCk = TextUtils.isEmpty(mPushPageUrl) ? null : CookieManager.getInstance().getCookie(mPushPageUrl);
+            String streamCk = cookieAncestors(streamUrl);
+            String pageCk = TextUtils.isEmpty(mPushPageUrl) ? null : cookieAncestors(mPushPageUrl);
             String sh = Uri.parse(streamUrl).getHost();
             String ph = TextUtils.isEmpty(mPushPageUrl) ? null : Uri.parse(mPushPageUrl).getHost();
-            if (TextUtils.isEmpty(pageCk) || sh == null || ph == null || !sameSite(sh, ph)) return streamCk;
+            // youzidj v3（审计 P1-1）：cookie 合并用严格同站，异租户/异 IP 不合并页面登录态。
+            if (TextUtils.isEmpty(pageCk) || sh == null || ph == null || !strictCookieSite(sh, ph)) return streamCk;
             return mergeCookieStrings(pageCk, streamCk);
         } catch (Throwable ignored) {
             return null;
         }
     }
+
+    /** youzidj v3（审计 P1-1）：cookie 合并专用严格同站——IP 只认全等；多级公共后缀
+     * （co.nz/com.br 等 co/com/org/net/ac/gov/edu + 两字母 TLD 形）与私有后缀
+     * （github.io/appspot.com/s3.amazonaws.com 等）按三段注册域判，异租户/异注册域
+     * 不合并页面登录态。sameSite 本体（导航/广告共用）不动。 */
+    private static boolean strictCookieSite(String a, String b) {
+        if (a == null || b == null) return false;
+        a = a.toLowerCase(Locale.US); b = b.toLowerCase(Locale.US);
+        if (a.equals(b)) return true;
+        if (isIpHost(a) || isIpHost(b)) return false;
+        String ra = strictRegistrable(a), rb = strictRegistrable(b);
+        return ra != null && ra.equals(rb);
+    }
+
+    private static boolean isIpHost(String h) {
+        return h.matches("\\d+\\.\\d+\\.\\d+\\.\\d+") || h.contains(":");
+    }
+
+    private static String strictRegistrable(String host) {
+        String[] p = host.split("\\.");
+        if (p.length < 2) return host;
+        String last2 = p[p.length - 2] + "." + p[p.length - 1];
+        if (host.endsWith(".s3.amazonaws.com") && p.length >= 4)
+            return p[p.length - 4] + ".s3.amazonaws.com";
+        boolean multi = ("github.io,gitlab.io,appspot.com,amazonaws.com,"
+                + "herokuapp.com,netlify.app,vercel.app,blogspot.com,wordpress.com,"
+                + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg").contains(last2)
+                || host.endsWith(".s3.amazonaws.com") || host.equals("s3.amazonaws.com")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"));
+        if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
+        return last2;
+    }
+
+    /** youzidj v3：按 URL 路径祖先逐级取 cookie 再合并——Path 限定 cookie
+     * （如 grant 种在 /media/<uuid>/ 下、账号 cookie 在 / 下）任一取法漏掉时
+     * 祖先并集补齐；只取同 host 祖先，不跨 host。 */
+    private String cookieAncestors(String url) {
+        String merged = null;
+        try {
+            Uri u = Uri.parse(url);
+            if (u.getScheme() == null || u.getHost() == null) return CookieManager.getInstance().getCookie(url);
+            String origin = u.getScheme() + "://" + u.getHost() + (u.getPort() > 0 ? ":" + u.getPort() : "");
+            java.util.List<String> paths = new java.util.ArrayList<>();
+            paths.add("/");
+            String path = u.getPath() == null ? "/" : u.getPath();
+            String[] segs = path.split("/");
+            StringBuilder cur = new StringBuilder();
+            int depth = 0;
+            for (String seg : segs) {
+                if (seg.isEmpty()) continue;
+                if (++depth > 16) break; // youzidj v4：祖先枚举深度上限，防深路径刷 getCookie
+                cur.append("/").append(seg);
+                paths.add(cur + "/");
+            }
+            paths.add(url);
+            for (String pth : paths) {
+                String ck = CookieManager.getInstance().getCookie(pth.startsWith("http") ? pth : origin + pth);
+                if (!TextUtils.isEmpty(ck)) merged = mergeCookieStrings(merged, ck);
+            }
+        } catch (Throwable ignored) {
+        }
+        return merged;
+    }
+
+    /** youzidj v3 诊断：只记 cookie 名与总长，永不记值。 */
+    private static String cookieNames(String cookie) {
+        if (TextUtils.isEmpty(cookie)) return "(无)";
+        StringBuilder sb = new StringBuilder();
+        for (String part : cookie.split(";")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            if (sb.length() > 0) sb.append(",");
+            sb.append(part.substring(0, eq).trim());
+        }
+        return sb + " len=" + cookie.length();
+    }
+
 
     static String mergeCookieStrings(String base, String override) {
         java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();

@@ -771,6 +771,14 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
             }
             mWebEpHeaders = Collections.emptyMap();
             mWebSniffPage = null;
+            // youzidj v3：推送落地现取 cookie（同手机）。
+            if (SiteApi.PUSH.equals(getKey()) && url != null && url.startsWith("http")) {
+                Map<String, String> landed = withFreshWebCookie(result.getHeader(), url,
+                        getIntent().getStringExtra("browserPage"));
+                if (!landed.isEmpty()) result.setHeader(landed);
+                com.github.catvod.crawler.DebugLogStore.add(com.github.catvod.crawler.diagnostics.LogCategory.PLAY,
+                        "Video", "youzidj v4 落地头 cookie 名=" + webCookieNames(landed.get("Cookie")) , false);
+            }
             final int seq = ++mWebResolveSeq;
             // push v45/v27：网页源（全局搜索结果）走 WebView 嗅探解出的地址，交播放器前同样升级多画质；其他源清掉标记、行为不变。
             try {
@@ -891,14 +899,12 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         if (headers != null) out.putAll(headers);
         try {
             if (TextUtils.isEmpty(stream)) return out;
-            String streamCk = android.webkit.CookieManager.getInstance().getCookie(stream);
-            String pageCk = TextUtils.isEmpty(page) ? null
-                    : android.webkit.CookieManager.getInstance().getCookie(page);
+            String streamCk = webCookieAncestors(stream);
+            String pageCk = TextUtils.isEmpty(page) ? null : webCookieAncestors(page);
             String sh = Uri.parse(stream).getHost();
             String ph = TextUtils.isEmpty(page) ? null : Uri.parse(page).getHost();
-            boolean related = sh != null && ph != null && (sh.equalsIgnoreCase(ph)
-                    || sh.toLowerCase(Locale.US).endsWith("." + ph.toLowerCase(Locale.US))
-                    || ph.toLowerCase(Locale.US).endsWith("." + sh.toLowerCase(Locale.US)));
+            // youzidj v3：严格同站（含兄弟子域）合并页面 cookie，异租户/异 IP 不合并。
+            boolean related = strictWebCookieSite(sh, ph);
             String fresh = related && !TextUtils.isEmpty(pageCk)
                     ? mergeWebCookieStrings(pageCk, streamCk) : streamCk;
             if (!TextUtils.isEmpty(fresh)) {
@@ -930,6 +936,72 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
             }
         }
         return String.join("; ", map.values());
+    }
+
+    /** youzidj v3：VA 侧严格同站（与 WPA strictCookieSite 同口径）+ 路径祖先 cookie 并集。 */
+    private static boolean strictWebCookieSite(String a, String b) {
+        if (a == null || b == null) return false;
+        a = a.toLowerCase(Locale.US); b = b.toLowerCase(Locale.US);
+        if (a.equals(b)) return true;
+        if (a.matches("\\d+\\.\\d+\\.\\d+\\.\\d+") || b.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")
+                || a.contains(":") || b.contains(":")) return false;
+        return strictWebRegistrable(a).equals(strictWebRegistrable(b));
+    }
+
+    private static String strictWebRegistrable(String host) {
+        String[] p = host.split("\\.");
+        if (p.length < 2) return host;
+        String last2 = p[p.length - 2] + "." + p[p.length - 1];
+        if (host.endsWith(".s3.amazonaws.com") && p.length >= 4)
+            return p[p.length - 4] + ".s3.amazonaws.com";
+        boolean multi = ("github.io,gitlab.io,appspot.com,amazonaws.com,"
+                + "herokuapp.com,netlify.app,vercel.app,blogspot.com,wordpress.com,"
+                + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg").contains(last2)
+                || host.endsWith(".s3.amazonaws.com") || host.equals("s3.amazonaws.com")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"));
+        if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
+        return last2;
+    }
+
+    private static String webCookieAncestors(String url) {
+        String merged = null;
+        try {
+            Uri u = Uri.parse(url);
+            if (u.getScheme() == null || u.getHost() == null)
+                return android.webkit.CookieManager.getInstance().getCookie(url);
+            String origin = u.getScheme() + "://" + u.getHost() + (u.getPort() > 0 ? ":" + u.getPort() : "");
+            java.util.List<String> paths = new java.util.ArrayList<>();
+            paths.add("/");
+            StringBuilder cur = new StringBuilder();
+            int depth = 0;
+            for (String seg : (u.getPath() == null ? "/" : u.getPath()).split("/")) {
+                if (seg.isEmpty()) continue;
+                if (++depth > 16) break; // youzidj v4：祖先枚举深度上限
+                cur.append("/").append(seg);
+                paths.add(cur + "/");
+            }
+            paths.add(url);
+            for (String pth : paths) {
+                String ck = android.webkit.CookieManager.getInstance()
+                        .getCookie(pth.startsWith("http") ? pth : origin + pth);
+                if (!TextUtils.isEmpty(ck)) merged = mergeWebCookieStrings(merged, ck);
+            }
+        } catch (Throwable ignored) {
+        }
+        return merged;
+    }
+
+    private static String webCookieNames(String cookie) {
+        if (TextUtils.isEmpty(cookie)) return "(无)";
+        StringBuilder sb = new StringBuilder();
+        for (String part : cookie.split(";")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            if (sb.length() > 0) sb.append(",");
+            sb.append(part.substring(0, eq).trim());
+        }
+        return sb + " len=" + cookie.length();
     }
 
     /** push v45/v27：网页源解出的地址起播前升级多画质（同推送 v43/v25 的 PushMultiRes；失败/非 m3u8 照原地址）。 */

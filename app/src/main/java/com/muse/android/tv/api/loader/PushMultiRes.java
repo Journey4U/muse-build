@@ -172,6 +172,8 @@ public final class PushMultiRes {
         } catch (Throwable ignored) {
         }
         STALE.remove(stream);
+        CHOSEN.remove(stream); // youzidj v4：offer 同清 CHOSEN，与声明对齐
+        DONE.remove(stream); // youzidj v3：重推必重试头，不吃旧 DONE
         String dm = declMaster == null ? "" : declMaster;
         if (defs.isEmpty() && dm.isEmpty()) {
             OFFERS.remove(stream);
@@ -189,6 +191,7 @@ public final class PushMultiRes {
         if (TextUtils.isEmpty(stream)) return;
         CHOSEN.remove(stream);
         STALE.remove(stream);
+        DONE.remove(stream); // youzidj v3：候选不足 2 套也清 DONE，重推重试
         if (sets == null || sets.size() < 2) {
             HEADER_SETS.remove(stream);
             return;
@@ -283,7 +286,8 @@ public final class PushMultiRes {
                 tried++;
                 if (f.code >= 200 && f.code < 300 && !f.ok()) { notM3u8++; if (firstBody == null) firstBody = f; }
                 if (isAuthFail(f)) authFail++;
-                codes.append("第").append(i + 1).append("套 ").append(f.code < 0 ? "失败" : String.valueOf(f.code)).append(f.code >= 200 && f.code < 300 && !f.ok() ? "(非m3u8)" : "");
+                codes.append("第").append(i + 1).append("套 ").append(f.code < 0 ? "失败" : String.valueOf(f.code)).append(f.code >= 200 && f.code < 300 && !f.ok() ? "(非m3u8)" : "")
+                        .append("[cookie:").append(cookieNamesOf(sets.get(i))).append("]");
                 if (f.ok()) {
                     got = f;
                     pick = i;
@@ -297,10 +301,10 @@ public final class PushMultiRes {
                 self = got;
             } else {
                 log("取清单试头：" + sets.size() + " 套都不成，照原头播放；" + codes);
-                if (tried > 0 && notM3u8 == tried) {
+                if (tried == sets.size() && notM3u8 == tried) {
                     STALE.put(url, Boolean.TRUE);
                     log("推送地址已失效（各套都回 2xx 但不是清单），交播放页现解");
-                } else if (tried > 0 && authFail == tried) {
+                } else if (tried == sets.size() && authFail == tried) {
                     // youzidj 修：全套 401/403 非清单——凭证缺失/过期，交播放页现解；
                     // 混有 2xx 非清单或网络失败时 authFail<tried，不判（维持原判）。
                     STALE.put(url, Boolean.TRUE);
@@ -347,7 +351,7 @@ public final class PushMultiRes {
             if (!dup) cands.add(new String[]{g, "同目录"});
         }
         for (String[] c : cands) {
-            Fetched m = fetch(c[0], headers);
+            Fetched m = fetch(c[0], stripCrossHostCreds(headers, url, c[0]));
             if (!m.ok()) continue;
             int n = countVariants(m.text);
             if (n < 2) continue;
@@ -777,6 +781,63 @@ public final class PushMultiRes {
         } catch (Throwable e) {
             return rel;
         }
+    }
+
+
+    /** youzidj v3 诊断：只记 cookie 名。 */
+    private static String cookieNamesOf(Map<String, String> set) {
+        if (set == null) return "(无)";
+        for (Map.Entry<String, String> e : set.entrySet()) {
+            if (e.getKey() == null || !e.getKey().equalsIgnoreCase("Cookie")
+                    || TextUtils.isEmpty(e.getValue())) continue;
+            StringBuilder sb = new StringBuilder();
+            for (String part : e.getValue().split(";")) {
+                int eq = part.indexOf('=');
+                if (eq <= 0) continue;
+                if (sb.length() > 0) sb.append(",");
+                sb.append(part.substring(0, eq).trim());
+            }
+            return sb.length() == 0 ? "(无)" : sb.toString();
+        }
+        return "(无)";
+    }
+
+    /** youzidj v3（审计 P1-2 部分）：候选主清单跨注册域时不带 Cookie/Authorization；
+     * 播放器分片 per-host 过滤不在本包文件面，README 列残留。 */
+    private static Map<String, String> stripCrossHostCreds(Map<String, String> headers, String from, String to) {
+        if (headers == null || headers.isEmpty()) return headers;
+        String fh = hostOf(from), th = hostOf(to);
+        if (fh != null && fh.equalsIgnoreCase(th)) return headers;
+        if (fh != null && th != null && strictRegistrable(fh).equals(strictRegistrable(th))
+                && !fh.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")) return headers;
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            String k = e.getKey();
+            if (k != null && (k.equalsIgnoreCase("Cookie") || k.equalsIgnoreCase("Authorization")
+                    || k.equalsIgnoreCase("Proxy-Authorization"))) continue;
+            out.put(k, e.getValue());
+        }
+        return out;
+    }
+
+    private static String hostOf(String url) {
+        try { return Uri.parse(url).getHost(); } catch (Throwable t) { return null; }
+    }
+
+    private static String strictRegistrable(String host) {
+        String[] p = host.toLowerCase(Locale.US).split("\\.");
+        if (p.length < 2) return host;
+        String last2 = p[p.length - 2] + "." + p[p.length - 1];
+        if (host.endsWith(".s3.amazonaws.com") && p.length >= 4)
+            return p[p.length - 4] + ".s3.amazonaws.com";
+        boolean multi = ("github.io,gitlab.io,appspot.com,amazonaws.com,"
+                + "herokuapp.com,netlify.app,vercel.app,blogspot.com,wordpress.com,"
+                + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg").contains(last2)
+                || host.endsWith(".s3.amazonaws.com") || host.equals("s3.amazonaws.com")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"));
+        if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
+        return last2;
     }
 
     /** youzidj 修：选中头按结构命名（去重后套数/次序不定，按位置猜名会记错日志）。 */

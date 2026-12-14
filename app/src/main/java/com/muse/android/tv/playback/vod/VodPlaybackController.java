@@ -818,10 +818,42 @@ public class VodPlaybackController {
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("Referer", pageUrl);
         headers.put("User-Agent", com.muse.android.tv.api.loader.HttpEpisodeResolver.nativeUa());
-        String cookie = probeCookie(streamUrl);
-        if (TextUtils.isEmpty(cookie)) cookie = probeCookie(pageUrl);
+        // youzidj v3/v4：严格同站才流+页 cookie 合并（账号 cookie 在页路径、grant 在流路径，
+        // either/or 取法缺一即 403）；非严格同站只取流 cookie，页面登录态不外送。
+        String streamCk = probeCookieAncestors(streamUrl);
+        String sh = probeHostOf(streamUrl), ph = probeHostOf(pageUrl);
+        String cookie = probeStrictCookieSite(sh, ph)
+                ? mergeProbeCookies(probeCookieAncestors(pageUrl), streamCk) : streamCk;
         if (!TextUtils.isEmpty(cookie)) headers.put("Cookie", cookie);
         return headers;
+    }
+
+
+    /** youzidj v4：控制器探活严格同站门（同 WPA strictCookieSite 口径）——非严格同站
+     * 只取流 cookie（流+路径祖先并集保留），页面 cookie 不合并，登录态不外送流 host。 */
+    private static boolean probeStrictCookieSite(String a, String b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
+        a = a.toLowerCase(Locale.US); b = b.toLowerCase(Locale.US);
+        if (a.equals(b)) return true;
+        if (a.matches("\\d+\\.\\d+\\.\\d+\\.\\d+") || b.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")
+                || a.contains(":") || b.contains(":")) return false;
+        return probeStrictRegistrable(a).equals(probeStrictRegistrable(b));
+    }
+
+    private static String probeStrictRegistrable(String host) {
+        String[] p = host.split("\\.");
+        if (p.length < 2) return host;
+        String last2 = p[p.length - 2] + "." + p[p.length - 1];
+        if (host.endsWith(".s3.amazonaws.com") && p.length >= 4)
+            return p[p.length - 4] + ".s3.amazonaws.com";
+        boolean multi = ("github.io,gitlab.io,appspot.com,amazonaws.com,"
+                + "herokuapp.com,netlify.app,vercel.app,blogspot.com,wordpress.com,"
+                + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg").contains(last2)
+                || host.endsWith(".s3.amazonaws.com") || host.equals("s3.amazonaws.com")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"));
+        if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
+        return last2;
     }
 
     private static String probeCookie(String url) {
@@ -830,6 +862,46 @@ public class VodPlaybackController {
         } catch (Throwable t) {
             return "";
         }
+    }
+
+    private static String probeCookieAncestors(String url) {
+        String merged = null;
+        try {
+            android.net.Uri u = android.net.Uri.parse(url);
+            if (u.getScheme() == null || u.getHost() == null) return probeCookie(url);
+            String origin = u.getScheme() + "://" + u.getHost() + (u.getPort() > 0 ? ":" + u.getPort() : "");
+            java.util.List<String> paths = new java.util.ArrayList<>();
+            paths.add("/");
+            StringBuilder cur = new StringBuilder();
+            int depth = 0;
+            for (String seg : (u.getPath() == null ? "/" : u.getPath()).split("/")) {
+                if (seg.isEmpty()) continue;
+                if (++depth > 16) break; // youzidj v4：祖先枚举深度上限
+                cur.append("/").append(seg);
+                paths.add(cur + "/");
+            }
+            paths.add(url);
+            for (String pth : paths) {
+                String ck = probeCookie(pth.startsWith("http") ? pth : origin + pth);
+                if (!TextUtils.isEmpty(ck)) merged = mergeProbeCookies(merged, ck);
+            }
+        } catch (Throwable ignored) {
+        }
+        return merged == null ? "" : merged;
+    }
+
+    private static String mergeProbeCookies(String base, String override) {
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        for (String src : new String[]{base, override}) {
+            if (TextUtils.isEmpty(src)) continue;
+            for (String part : src.split(";")) {
+                String p = part.trim();
+                int eq = p.indexOf('=');
+                if (eq <= 0) continue;
+                map.put(p.substring(0, eq).trim(), p);
+            }
+        }
+        return String.join("; ", map.values());
     }
 
     /**
