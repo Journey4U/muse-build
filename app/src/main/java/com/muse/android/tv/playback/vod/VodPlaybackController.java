@@ -430,6 +430,9 @@ public class VodPlaybackController {
         if (!u.startsWith("http://") && !u.startsWith("https://")) return false;
         if (java.util.regex.Pattern.compile("[\\x00-\\x20\\x7f\\\\]").matcher(u).find()) return false;
         if (isEncodedPathMediaQuery(u)) return false;
+        // youzidj v5：init/编号分片/.m4s 段不是可播直链（与 WPA/VA 同口径）。
+        { String pth = u.split("[?#]")[0]; String bn = pth.substring(pth.lastIndexOf('/') + 1);
+          if (bn.matches("init([._-].*)?\\.(mp4|m4s|m4v)") || bn.matches("(seg|segment|chunk|frag|fragment|part)[-_]?[0-9]+\\.(mp4|m4s)") || bn.endsWith(".m4s")) return false; }
         return java.util.regex.Pattern.compile("\\.(?:m3u8|mp4|mkv|ts|flv|mov|webm|m4s|mpd)(?:$|[?#&]|%22|%27|\\\"|')").matcher(u).find();
     }
 
