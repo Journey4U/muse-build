@@ -927,7 +927,10 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
             String sh = Uri.parse(stream).getHost();
             String ph = TextUtils.isEmpty(page) ? null : Uri.parse(page).getHost();
             // youzidj v3：严格同站（含兄弟子域）合并页面 cookie，异租户/异 IP 不合并。
-            boolean related = strictWebCookieSite(sh, ph);
+            // youzidj v11 P1-8：https 页 → http 流不合并页面 cookie（Secure 不明文外送）。
+            boolean downgrade = page != null && page.regionMatches(true, 0, "https://", 0, 8)
+                    && stream.regionMatches(true, 0, "http://", 0, 7);
+            boolean related = !downgrade && strictWebCookieSite(sh, ph);
             String fresh = related && !TextUtils.isEmpty(pageCk)
                     ? mergeWebCookieStrings(pageCk, streamCk) : streamCk;
             // youzidj v9 P1-3：旧 Cookie 一律剥离，只带严门合并结果（跨站/异租户不外送页面登录态；
@@ -967,18 +970,36 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         return strictWebRegistrable(a).equals(strictWebRegistrable(b));
     }
 
+    // youzidj v11 P1-9：私有后缀表补全（pages.dev/workers.dev/cloudfront.net/
+    // firebaseapp.com/azurewebsites.net/b-cdn.net/web.app 等）+ s3 regional/website
+    // 形 + 省域 *.ah.cn 形 + 尾点归一；表外未知多级后缀仍按两段判（残留见 README，
+    // 非完整 PSL）。异租户不合并页面 cookie、不保留整套头。
     private static String strictWebRegistrable(String host) {
+        if (host == null) return "";
+        host = host.toLowerCase(java.util.Locale.US).replaceAll("\\.+$", "");
         String[] p = host.split("\\.");
         if (p.length < 2) return host;
+        // s3 形：bucket.s3.amazonaws.com / bucket.s3.<region>.amazonaws.com /
+        // bucket.s3-website[-.]<region>.amazonaws.com 均以 bucket 为租户段；
+        // s3.<region>.amazonaws.com（path-style 桶在路径里）整 host 为注册域。
+        for (int i = 1; i < p.length - 1; i++) {
+            if (p[i].equals("s3") || p[i].startsWith("s3-website")) {
+                StringBuilder sb = new StringBuilder(p[i - 1]);
+                for (int j = i; j < p.length; j++) sb.append('.').append(p[j]);
+                return sb.toString();
+            }
+        }
+        if (p[0].equals("s3") && p.length >= 4) return host;
         String last2 = p[p.length - 2] + "." + p[p.length - 1];
-        if (host.endsWith(".s3.amazonaws.com") && p.length >= 4)
-            return p[p.length - 4] + ".s3.amazonaws.com";
-        boolean multi = ("github.io,gitlab.io,appspot.com,amazonaws.com,"
-                + "herokuapp.com,netlify.app,vercel.app,blogspot.com,wordpress.com,"
+        boolean multi = (",github.io,gitlab.io,appspot.com,amazonaws.com,herokuapp.com,"
+                + "netlify.app,vercel.app,blogspot.com,wordpress.com,pages.dev,workers.dev,"
+                + "cloudfront.net,firebaseapp.com,azurewebsites.net,b-cdn.net,web.app,r2.dev,"
+                + "deno.dev,fly.dev,onrender.com,railway.app,glitch.me,repl.co,replit.dev,"
+                + "hf.space,streamlit.app,bitbucket.io,gitbook.io,readthedocs.io,surge.sh,"
                 + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
-                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg").contains(last2)
-                || host.endsWith(".s3.amazonaws.com") || host.equals("s3.amazonaws.com")
-                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"));
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg,").contains("," + last2 + ",")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"))
+                || (p[p.length - 1].equals("cn") && p[p.length - 2].matches("ah|bj|cq|fj|gd|gs|gx|gz|ha|hb|he|hi|hl|hn|jl|js|jx|ln|nm|nx|qh|sc|sd|sh|sn|sx|tj|xj|xz|yn|zj|hk|mo|tw"));
         if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
         return last2;
     }
@@ -1075,7 +1096,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                         @Override
                         public void onFailed() {
                             hideProgress();
-                            if (isHostFinishing()) return;
+                            if (isHostFinishing() || !episode.isSelected()) return;
                             Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
                         }
                     });
@@ -1091,12 +1112,49 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
         }
         showProgress();
         Notify.show(getString(R.string.browser_resolving_episode, episode.getName()));
+        // youzidj v11 切集路由：已知 decl/凭证形 seeding 先行 + HttpResolver
+        // 并行，先解出者交付（同手机）；非 decl 形维持原串行兜底。
+        final java.util.concurrent.atomic.AtomicBoolean raceDone = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean httpFailed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean browserFailed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<WebPlayActivity.BrowserEpisodeCallback> seedCb =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final boolean declForm = WebPlayActivity.hasDeclCredentialForm();
+        if (declForm && !TextUtils.isEmpty(episode.getPageUrl())) {
+            WebPlayActivity.BrowserEpisodeCallback pageCb = new WebPlayActivity.BrowserEpisodeCallback() {
+                @Override
+                public void onResolved(String url, Map<String, String> headers) {
+                    if (isHostFinishing() || !episode.isSelected()) return;
+                    if (!raceDone.compareAndSet(false, true)) return;
+                    hideProgress();
+                    mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
+                    episode.setUrl(url);
+                    mVod.playResolvedEpisode(episode);
+                }
+
+                @Override
+                public void onFailed() {
+                    browserFailed.set(true);
+                    if (isHostFinishing() || !episode.isSelected() || raceDone.get()) return;
+                    if (httpFailed.get() && raceDone.compareAndSet(false, true)) {
+                        hideProgress();
+                        Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                    }
+                }
+            };
+            seedCb.set(pageCb);
+            if (!WebPlayActivity.requestBrowserPageResolve(episode.getPageUrl(), episode.getName(), pageCb)) {
+                seedCb.set(null);
+                browserFailed.set(true);
+            }
+        }
         HttpEpisodeResolver.resolve(this, episode.getPageUrl(), getIntent().getStringExtra("browserOrigin"), getIntent().getStringExtra("browserVid"), new HttpEpisodeResolver.Callback() {
             @Override
             public void onResolved(String url, Map<String, String> headers) {
-                hideProgress();
-                // push v6 Layer 1：解析中用户已切走别的集时不回切；已选中的集只重跑 playEpisode，不重进 selectEpisode（重进会再写一次历史，旧集位置污染新集槽）。
                 if (isHostFinishing() || !episode.isSelected()) return;
+                if (!raceDone.compareAndSet(false, true)) return;
+                hideProgress();
+                if (seedCb.get() != null) WebPlayActivity.cancelBrowserPageResolve(seedCb.get());
                 mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
                 episode.setUrl(url);
                 mVod.playResolvedEpisode(episode);
@@ -1104,6 +1162,16 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
 
             @Override
             public void onFailed() {
+                httpFailed.set(true);
+                if (isHostFinishing() || !episode.isSelected() || raceDone.get()) return;
+                if (declForm) {
+                    if (seedCb.get() != null && !browserFailed.get()) return;
+                    if (raceDone.compareAndSet(false, true)) {
+                        hideProgress();
+                        Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                    }
+                    return;
+                }
                 // push v15 (e1)：HTTP 解析失败兜底——枫叶 parse 回 HTML 播放器页、纯 HTTP
                 // 解不出的确定性失败，改让后台栈里的现有浏览器直接导航到该集播放页，
                 // 站方自己解流、现有嗅探抓回（复用 v14 (c) 的轮询/回交机器，不另造）。
@@ -1128,7 +1196,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                         @Override
                         public void onFailed() {
                             hideProgress();
-                            if (isHostFinishing()) return;
+                            if (isHostFinishing() || !episode.isSelected()) return;
                             Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
                         }
                     });
@@ -1177,7 +1245,8 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
 
             @Override
             public void onFailed() {
-                if (isHostFinishing()) return;
+                // youzidj v11 P1-6：旧回调先查 isSelected，不误伤当前新集（同手机）。
+                if (isHostFinishing() || !episode.isSelected()) return;
                 // youzidj v8 P2-5：报错恢复 HTTP 现解失败改后台浏览器点播种 grant 再交付。
                 boolean requested = WebPlayActivity.requestBrowserPageResolve(episode.getPageUrl(), episode.getName(), new WebPlayActivity.BrowserEpisodeCallback() {
                     @Override
@@ -1191,7 +1260,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                     @Override
                     public void onFailed() {
                         hideProgress();
-                        if (isHostFinishing()) return;
+                        if (isHostFinishing() || !episode.isSelected()) return;
                         Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
                         mVod.playbackError(errorMsg);
                     }

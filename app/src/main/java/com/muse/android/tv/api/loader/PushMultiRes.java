@@ -662,12 +662,18 @@ public final class PushMultiRes {
         return n;
     }
 
-    /** 主清单的某一档（解析成绝对地址后）与推送地址同路径（一方路径以另一方结尾，容站方 /jmpres/ 之类代理前缀）。 */
+    /**
+     * youzidj v11 P1-7：主清单变体与推送地址身份关联——比 host + path + query
+     * 身份，不再只比 path。query 承载集身份/凭证（?ep=2 形）时变体须同值，
+     * 通用短 path（/index.m3u8、/720p.m3u8 等）不单独关联（须 query 身份
+     * 强匹配且同 host），跨 host 同 path 不关联（path 全等且非通用、query
+     * 身份相符才放行）。urlset 等价同过 host/query 门。宁不升级不播错集。
+     */
     static boolean associates(String master, String masterUrl, String stream) {
         String sp = pathOf(stream);
         if (TextUtils.isEmpty(sp)) return false;
-        // 2026-11-29 B：urlset 等价——主清单与推送同前缀、同片子编号，且推送的档位都在主清单档位里（推送可能是单档 master、其 index 子清单或单档 mp4）。
-        if (urlsetAssoc(pathOf(masterUrl), sp)) return true;
+        String sHost = hostOf(stream);
+        if (urlsetAssoc(pathOf(masterUrl), sp) && assocHostQuery(masterUrl, stream)) return true;
         String[] lines = master.split("\\r?\\n");
         boolean expect = false;
         for (String raw : lines) {
@@ -680,12 +686,84 @@ public final class PushMultiRes {
             if (l.startsWith("#")) continue;
             if (!expect) continue;
             expect = false;
-            String vp = pathOf(resolve(masterUrl, l));
+            String variant = resolve(masterUrl, l);
+            String vp = pathOf(variant);
             if (TextUtils.isEmpty(vp)) continue;
-            if (vp.equals(sp) || vp.endsWith(sp) || sp.endsWith(vp)) return true;
-            if (urlsetAssoc(vp, sp)) return true;
+            if (!assocHostQuery(variant, stream)) continue;
+            boolean sameHost = sHost != null && sHost.equalsIgnoreCase(hostOf(variant));
+            boolean pathEq = vp.equals(sp);
+            boolean suffix = (vp.endsWith(sp) && sp.startsWith("/"))
+                    || (sp.endsWith(vp) && vp.startsWith("/"));
+            if (!pathEq && !suffix) {
+                if (urlsetAssoc(vp, sp)) return true;
+                continue;
+            }
+            String shorter = vp.length() <= sp.length() ? vp : sp;
+            if (isGenericStreamPath(shorter)) {
+                // 通用 path 只认 query 身份强匹配（assocHostQuery 已验同值，
+                // 还须确有身份参数且同 host），否则任意集 decl 都能冒充。
+                if (sameHost && hasQueryIdentity(stream)) return true;
+                continue;
+            }
+            if (!sameHost && !pathEq) continue;
+            return true;
         }
         return false;
+    }
+
+    private static boolean isGenericStreamPath(String path) {
+        if (path == null) return true;
+        String[] segs = path.toLowerCase(Locale.ROOT).split("/");
+        int real = 0;
+        for (String seg : segs) {
+            if (seg.isEmpty()) continue;
+            real++;
+            String base = seg.replaceAll("\\.(m3u8|mp4)$", "");
+            if (!base.matches("index|master|playlist|main|stream|video|chunklist|manifest|"
+                    + "hls|live|play|vod|media|output|default|\\d{3,4}p?|\\d{3,4}x\\d{3,4}|"
+                    + "(360|480|540|720|1080|1440|2160)p?(_\\d+k?)?")) return false;
+        }
+        return real <= 3;
+    }
+
+    private static java.util.Map<String, String> queryParams(String url) {
+        java.util.Map<String, String> out = new java.util.LinkedHashMap<>();
+        try {
+            String q = Uri.parse(url).getEncodedQuery();
+            if (q == null) return out;
+            for (String part : q.split("&")) {
+                int eq = part.indexOf('=');
+                if (eq <= 0) continue;
+                out.put(part.substring(0, eq).toLowerCase(Locale.ROOT), part.substring(eq + 1));
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private static boolean isIdentityParam(String k) {
+        return k.matches("ep|episode|nid|id|vid|video|vod|movie|media|content|asset|"
+                + "stream|sid|source|line|part|seq|num|index|file|path|url");
+    }
+
+    private static boolean hasQueryIdentity(String url) {
+        for (String k : queryParams(url).keySet()) if (isIdentityParam(k)) return true;
+        return false;
+    }
+
+    /** host/query 身份门：身份参数任一在场须双边同值（缺失即不关联）；token 类挥发参数不比。 */
+    private static boolean assocHostQuery(String variant, String stream) {
+        java.util.Map<String, String> vq = queryParams(variant);
+        java.util.Map<String, String> sq = queryParams(stream);
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        keys.addAll(vq.keySet());
+        keys.addAll(sq.keySet());
+        for (String k : keys) {
+            if (!isIdentityParam(k)) continue;
+            String vv = vq.get(k), sv = sq.get(k);
+            if (vv == null || sv == null || !vv.equals(sv)) return false;
+        }
+        return true;
     }
 
     /** 2026-11-29 B：urlset 等价判定（纯字符串，不联网）。masterPath 须是 ≥2 档的 urlset；streamPath 为 urlset 或「编号-档位.mp4」。 */
@@ -807,8 +885,11 @@ public final class PushMultiRes {
     private static Map<String, String> stripCrossHostCreds(Map<String, String> headers, String from, String to) {
         if (headers == null || headers.isEmpty()) return headers;
         String fh = hostOf(from), th = hostOf(to);
-        if (fh != null && fh.equalsIgnoreCase(th)) return headers;
-        if (fh != null && th != null && strictRegistrable(fh).equals(strictRegistrable(th))
+        // youzidj v11 P1-8：https → http 降级同剥 Cookie/Authorization（Secure 不明文外送）。
+        boolean downgrade = from != null && from.regionMatches(true, 0, "https://", 0, 8)
+                && to != null && to.regionMatches(true, 0, "http://", 0, 7);
+        if (!downgrade && fh != null && fh.equalsIgnoreCase(th)) return headers;
+        if (!downgrade && fh != null && th != null && strictRegistrable(fh).equals(strictRegistrable(th))
                 && !fh.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")) return headers;
         Map<String, String> out = new LinkedHashMap<>();
         for (Map.Entry<String, String> e : headers.entrySet()) {
@@ -824,18 +905,36 @@ public final class PushMultiRes {
         try { return Uri.parse(url).getHost(); } catch (Throwable t) { return null; }
     }
 
+    // youzidj v11 P1-9：私有后缀表补全（pages.dev/workers.dev/cloudfront.net/
+    // firebaseapp.com/azurewebsites.net/b-cdn.net/web.app 等）+ s3 regional/website
+    // 形 + 省域 *.ah.cn 形 + 尾点归一；表外未知多级后缀仍按两段判（残留见 README，
+    // 非完整 PSL）。异租户不合并页面 cookie、不保留整套头。
     private static String strictRegistrable(String host) {
-        String[] p = host.toLowerCase(Locale.US).split("\\.");
+        if (host == null) return "";
+        host = host.toLowerCase(java.util.Locale.US).replaceAll("\\.+$", "");
+        String[] p = host.split("\\.");
         if (p.length < 2) return host;
+        // s3 形：bucket.s3.amazonaws.com / bucket.s3.<region>.amazonaws.com /
+        // bucket.s3-website[-.]<region>.amazonaws.com 均以 bucket 为租户段；
+        // s3.<region>.amazonaws.com（path-style 桶在路径里）整 host 为注册域。
+        for (int i = 1; i < p.length - 1; i++) {
+            if (p[i].equals("s3") || p[i].startsWith("s3-website")) {
+                StringBuilder sb = new StringBuilder(p[i - 1]);
+                for (int j = i; j < p.length; j++) sb.append('.').append(p[j]);
+                return sb.toString();
+            }
+        }
+        if (p[0].equals("s3") && p.length >= 4) return host;
         String last2 = p[p.length - 2] + "." + p[p.length - 1];
-        if (host.endsWith(".s3.amazonaws.com") && p.length >= 4)
-            return p[p.length - 4] + ".s3.amazonaws.com";
-        boolean multi = ("github.io,gitlab.io,appspot.com,amazonaws.com,"
-                + "herokuapp.com,netlify.app,vercel.app,blogspot.com,wordpress.com,"
+        boolean multi = (",github.io,gitlab.io,appspot.com,amazonaws.com,herokuapp.com,"
+                + "netlify.app,vercel.app,blogspot.com,wordpress.com,pages.dev,workers.dev,"
+                + "cloudfront.net,firebaseapp.com,azurewebsites.net,b-cdn.net,web.app,r2.dev,"
+                + "deno.dev,fly.dev,onrender.com,railway.app,glitch.me,repl.co,replit.dev,"
+                + "hf.space,streamlit.app,bitbucket.io,gitbook.io,readthedocs.io,surge.sh,"
                 + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
-                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg").contains(last2)
-                || host.endsWith(".s3.amazonaws.com") || host.equals("s3.amazonaws.com")
-                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"));
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg,").contains("," + last2 + ",")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"))
+                || (p[p.length - 1].equals("cn") && p[p.length - 2].matches("ah|bj|cq|fj|gd|gs|gx|gz|ha|hb|he|hi|hl|hn|jl|js|jx|ln|nm|nx|qh|sc|sd|sh|sn|sx|tj|xj|xz|yn|zj|hk|mo|tw"));
         if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
         return last2;
     }

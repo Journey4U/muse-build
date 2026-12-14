@@ -87,11 +87,12 @@ public class ExoMediaSourceFactory implements MediaSource.Factory {
         // （预加载清单）host 学习为允许域，Referer host 亦允许。无 cookie 源不装。
         boolean hasCookie = false;
         String refererHost = null;
+        String refererScheme = null;
         if (headers != null) for (Map.Entry<String, String> e : headers.entrySet()) {
             if (e.getKey() == null) continue;
             if (e.getKey().equalsIgnoreCase("Cookie") || e.getKey().equalsIgnoreCase("Authorization")) hasCookie = true;
             if (e.getKey().equalsIgnoreCase("Referer") && e.getValue() != null) {
-                try { refererHost = android.net.Uri.parse(e.getValue()).getHost(); } catch (Throwable ignored) {}
+                try { refererHost = android.net.Uri.parse(e.getValue()).getHost(); refererScheme = android.net.Uri.parse(e.getValue()).getScheme(); } catch (Throwable ignored) {}
             }
         }
         if (hasCookie) {
@@ -100,7 +101,7 @@ public class ExoMediaSourceFactory implements MediaSource.Factory {
                     || k.equalsIgnoreCase("Authorization") || k.equalsIgnoreCase("Proxy-Authorization")));
             HttpDataSource.Factory noCookieFactory = new OkHttpDataSource.Factory(OkHttp.player());
             noCookieFactory.setDefaultRequestProperties(stripped);
-            upstream = new CookieHostDataSource.Factory(factory, noCookieFactory, null, refererHost);
+            upstream = new CookieHostDataSource.Factory(factory, noCookieFactory, null, refererHost, null, refererScheme);
         }
         return new DefaultDataSource.Factory(App.get(), upstream);
     }
@@ -154,11 +155,12 @@ public class ExoMediaSourceFactory implements MediaSource.Factory {
         boolean hasCookie = false;
         Map<String, String> cookieStripped = null;
         String refererHost = null;
+        String refererScheme = null;
         for (Map.Entry<String, String> e : headers.entrySet()) {
             if (e.getKey() == null) continue;
             if (e.getKey().equalsIgnoreCase("Cookie") || e.getKey().equalsIgnoreCase("Authorization")) hasCookie = true;
             if (e.getKey().equalsIgnoreCase("Referer") && e.getValue() != null) {
-                try { refererHost = android.net.Uri.parse(e.getValue()).getHost(); } catch (Throwable ignored) {}
+                try { refererHost = android.net.Uri.parse(e.getValue()).getHost(); refererScheme = android.net.Uri.parse(e.getValue()).getScheme(); } catch (Throwable ignored) {}
             }
         }
         if (hasCookie && mediaItem.localConfiguration != null) {
@@ -169,7 +171,8 @@ public class ExoMediaSourceFactory implements MediaSource.Factory {
             HttpDataSource.Factory noCookieFactory = new OkHttpDataSource.Factory(OkHttp.player());
             noCookieFactory.setDefaultRequestProperties(stripped);
             String manifestHost = mediaItem.localConfiguration.uri.getHost();
-            upstream = new CookieHostDataSource.Factory(httpFactory, noCookieFactory, manifestHost, refererHost);
+            upstream = new CookieHostDataSource.Factory(httpFactory, noCookieFactory, manifestHost, refererHost,
+                    mediaItem.localConfiguration.uri.getScheme(), refererScheme);
         }
         if (nbHost != null) {
             // 2026-11-30 v72：NB 分片来源规则——同主机带 Referer、跨主机去 Referer（只限 NB getM3u8）。
