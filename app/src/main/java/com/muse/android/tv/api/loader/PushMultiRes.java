@@ -50,6 +50,13 @@ import okhttp3.ResponseBody;
  * Referer=当前页 → 不带 Referer），取推送地址这一步（原本就有的第一次取清单）按序试，首个 2xx 且以 #EXTM3U 开头的
  * 那套即为选中头：后续找主清单/合成都用它，并交回播放器（Exo、MPV 的子清单/分片/key 请求都走这套头）。
  * 不另起网络往返；单次超时 5 秒、几套合计不超过 7 秒（沿用现值）；都不成照原头。记一行「播放」日志（选中第几套、各套状态码）。
+ *
+ * youzidj 修（2026-12-13，通用不认站名）：候选头第一套改为「新鲜 Cookie + Referer=当前页」
+ * （WPA offerPushHeaderSets 登记，选中后 chosenHeaders 交播放器、分片同头）；取清单全部尝试
+ * 都回 401/403 且非清单时同样判 STALE 交播放页现解——凭证类站点无 grant cookie 时清单地址
+ * 回 403 JSON，原判只认 2xx 非清单，失效地址直交播放器报 Manifest Malformed。口径收紧：
+ * 只有全部尝试都 401/403 才判；混有 2xx 非清单维持原判（不判）；网络失败（-1）不判。
+ * 风险：真 403 防盗链站会多走一次播放页现解，现解失败照原地址起播（既有回落），不播错集。
  */
 public final class PushMultiRes {
 
@@ -80,6 +87,7 @@ public final class PushMultiRes {
     private static final Map<String, Map<String, String>> CHOSEN = lru(32);
     // 2026-11-30 A（麦田 NB 推送第一集）：取推送地址时每套头都是「2xx 但不是 m3u8」（限时地址已失效，站方回文字页）→ 记为失效，
     // 推送落地据此改用播放页现解（VideoActivity），不把失效地址交播放器。只看这一次取回的结构，不认站名。
+    // youzidj 修：全部尝试都 401/403 非清单（凭证缺失/过期）同判失效，口径见类注释。
     private static final Map<String, Boolean> STALE = lru(16);
 
     private PushMultiRes() {
@@ -164,6 +172,8 @@ public final class PushMultiRes {
         } catch (Throwable ignored) {
         }
         STALE.remove(stream);
+        CHOSEN.remove(stream); // youzidj v4：offer 同清 CHOSEN，与声明对齐
+        DONE.remove(stream); // youzidj v3：重推必重试头，不吃旧 DONE
         String dm = declMaster == null ? "" : declMaster;
         if (defs.isEmpty() && dm.isEmpty()) {
             OFFERS.remove(stream);
@@ -174,13 +184,14 @@ public final class PushMultiRes {
     }
 
     /**
-     * push v49/v33：登记推送地址的候选请求头（按试的顺序：原样嗅到的头 → Referer=当前页 → 不带 Referer；
+     * push v49/v33：登记推送地址的候选请求头（按试的顺序：新鲜 Cookie+Referer=当前页 → 原样嗅到的头 → 新鲜 Cookie 不带 Referer；
      * 重复的已由调用方去掉）。主线程调用。只登记、不联网；upgrade 取推送地址那一步按序试。
      */
     public static void offerHeaders(String stream, List<Map<String, String>> sets) {
         if (TextUtils.isEmpty(stream)) return;
         CHOSEN.remove(stream);
         STALE.remove(stream);
+        DONE.remove(stream); // youzidj v3：候选不足 2 套也清 DONE，重推重试
         if (sets == null || sets.size() < 2) {
             HEADER_SETS.remove(stream);
             return;
@@ -198,7 +209,8 @@ public final class PushMultiRes {
         return h == null ? null : new LinkedHashMap<>(h);
     }
 
-    /** 2026-11-30 A：upgrade 取推送地址时所有候选头都回「2xx 但不是 m3u8」（地址已失效）。没取过、或有一套取到清单/报 HTTP 错时为 false。 */
+    /** 2026-11-30 A + youzidj 修：upgrade 取推送地址时全部尝试都回「2xx 但不是 m3u8」，或全部都回
+     * 401/403 非清单（地址已失效/凭证缺失）。没取过、混有其他状态、或有一套取到清单时为 false。 */
     public static boolean isStale(String url) {
         return !TextUtils.isEmpty(url) && STALE.containsKey(url);
     }
@@ -262,6 +274,7 @@ public final class PushMultiRes {
             int pick = -1;
             int tried = 0;
             int notM3u8 = 0;
+            int authFail = 0; // youzidj 修：全部尝试都 401/403 非清单同判失效
             for (int i = 0; i < sets.size(); i++) {
                 long left = deadline - System.currentTimeMillis();
                 if (codes.length() > 0) codes.append("，");
@@ -272,7 +285,9 @@ public final class PushMultiRes {
                 Fetched f = fetch(url, sets.get(i), Math.min(TIMEOUT_MS, left));
                 tried++;
                 if (f.code >= 200 && f.code < 300 && !f.ok()) { notM3u8++; if (firstBody == null) firstBody = f; }
-                codes.append("第").append(i + 1).append("套 ").append(f.code < 0 ? "失败" : String.valueOf(f.code)).append(f.code >= 200 && f.code < 300 && !f.ok() ? "(非m3u8)" : "");
+                if (isAuthFail(f)) authFail++;
+                codes.append("第").append(i + 1).append("套 ").append(f.code < 0 ? "失败" : String.valueOf(f.code)).append(f.code >= 200 && f.code < 300 && !f.ok() ? "(非m3u8)" : "")
+                        .append("[cookie:").append(cookieNamesOf(sets.get(i))).append("]");
                 if (f.ok()) {
                     got = f;
                     pick = i;
@@ -282,13 +297,18 @@ public final class PushMultiRes {
             if (got != null) {
                 headers = new LinkedHashMap<>(sets.get(pick));
                 CHOSEN.put(url, new LinkedHashMap<>(headers));
-                log("取清单试头：选中第" + (pick + 1) + "套（" + headerSetName(pick, sets.size()) + "）；" + codes);
+                log("取清单试头：选中第" + (pick + 1) + "套（" + headerSetName(sets.get(pick)) + "）；" + codes);
                 self = got;
             } else {
                 log("取清单试头：" + sets.size() + " 套都不成，照原头播放；" + codes);
-                if (tried > 0 && notM3u8 == tried) {
+                if (tried == sets.size() && notM3u8 == tried) {
                     STALE.put(url, Boolean.TRUE);
                     log("推送地址已失效（各套都回 2xx 但不是清单），交播放页现解");
+                } else if (tried == sets.size() && authFail == tried) {
+                    // youzidj 修：全套 401/403 非清单——凭证缺失/过期，交播放页现解；
+                    // 混有 2xx 非清单或网络失败时 authFail<tried，不判（维持原判）。
+                    STALE.put(url, Boolean.TRUE);
+                    log("推送地址凭证失效（各套都回 401/403 且不是清单），交播放页现解");
                 }
                 self = firstBody != null ? firstBody : new Fetched(-1, "", url);
             }
@@ -297,6 +317,11 @@ public final class PushMultiRes {
             if (self.code >= 200 && self.code < 300 && !self.ok()) {
                 STALE.put(url, Boolean.TRUE);
                 log("推送地址已失效（回 2xx 但不是清单），交播放页现解");
+            } else if (isAuthFail(self)) {
+                // youzidj 修：单套头（无候选登记）取清单 401/403 非清单同判失效交现解；
+                // 网络失败 code=-1 不判。
+                STALE.put(url, Boolean.TRUE);
+                log("推送地址凭证失效（回 401/403 且不是清单），交播放页现解");
             }
         }
         // bika v8：签名接口形假直链（取回 JSON {"url":"/m3v/…m3u8"} 不是清单）——
@@ -326,7 +351,7 @@ public final class PushMultiRes {
             if (!dup) cands.add(new String[]{g, "同目录"});
         }
         for (String[] c : cands) {
-            Fetched m = fetch(c[0], headers);
+            Fetched m = fetch(c[0], stripCrossHostCreds(headers, url, c[0]));
             if (!m.ok()) continue;
             int n = countVariants(m.text);
             if (n < 2) continue;
@@ -637,12 +662,18 @@ public final class PushMultiRes {
         return n;
     }
 
-    /** 主清单的某一档（解析成绝对地址后）与推送地址同路径（一方路径以另一方结尾，容站方 /jmpres/ 之类代理前缀）。 */
+    /**
+     * youzidj v11 P1-7：主清单变体与推送地址身份关联——比 host + path + query
+     * 身份，不再只比 path。query 承载集身份/凭证（?ep=2 形）时变体须同值，
+     * 通用短 path（/index.m3u8、/720p.m3u8 等）不单独关联（须 query 身份
+     * 强匹配且同 host），跨 host 同 path 不关联（path 全等且非通用、query
+     * 身份相符才放行）。urlset 等价同过 host/query 门。宁不升级不播错集。
+     */
     static boolean associates(String master, String masterUrl, String stream) {
         String sp = pathOf(stream);
         if (TextUtils.isEmpty(sp)) return false;
-        // 2026-11-29 B：urlset 等价——主清单与推送同前缀、同片子编号，且推送的档位都在主清单档位里（推送可能是单档 master、其 index 子清单或单档 mp4）。
-        if (urlsetAssoc(pathOf(masterUrl), sp)) return true;
+        String sHost = hostOf(stream);
+        if (urlsetAssoc(pathOf(masterUrl), sp) && assocHostQuery(masterUrl, stream)) return true;
         String[] lines = master.split("\\r?\\n");
         boolean expect = false;
         for (String raw : lines) {
@@ -655,12 +686,84 @@ public final class PushMultiRes {
             if (l.startsWith("#")) continue;
             if (!expect) continue;
             expect = false;
-            String vp = pathOf(resolve(masterUrl, l));
+            String variant = resolve(masterUrl, l);
+            String vp = pathOf(variant);
             if (TextUtils.isEmpty(vp)) continue;
-            if (vp.equals(sp) || vp.endsWith(sp) || sp.endsWith(vp)) return true;
-            if (urlsetAssoc(vp, sp)) return true;
+            if (!assocHostQuery(variant, stream)) continue;
+            boolean sameHost = sHost != null && sHost.equalsIgnoreCase(hostOf(variant));
+            boolean pathEq = vp.equals(sp);
+            boolean suffix = (vp.endsWith(sp) && sp.startsWith("/"))
+                    || (sp.endsWith(vp) && vp.startsWith("/"));
+            if (!pathEq && !suffix) {
+                if (urlsetAssoc(vp, sp)) return true;
+                continue;
+            }
+            String shorter = vp.length() <= sp.length() ? vp : sp;
+            if (isGenericStreamPath(shorter)) {
+                // 通用 path 只认 query 身份强匹配（assocHostQuery 已验同值，
+                // 还须确有身份参数且同 host），否则任意集 decl 都能冒充。
+                if (sameHost && hasQueryIdentity(stream)) return true;
+                continue;
+            }
+            if (!sameHost && !pathEq) continue;
+            return true;
         }
         return false;
+    }
+
+    private static boolean isGenericStreamPath(String path) {
+        if (path == null) return true;
+        String[] segs = path.toLowerCase(Locale.ROOT).split("/");
+        int real = 0;
+        for (String seg : segs) {
+            if (seg.isEmpty()) continue;
+            real++;
+            String base = seg.replaceAll("\\.(m3u8|mp4)$", "");
+            if (!base.matches("index|master|playlist|main|stream|video|chunklist|manifest|"
+                    + "hls|live|play|vod|media|output|default|\\d{3,4}p?|\\d{3,4}x\\d{3,4}|"
+                    + "(360|480|540|720|1080|1440|2160)p?(_\\d+k?)?")) return false;
+        }
+        return real <= 3;
+    }
+
+    private static java.util.Map<String, String> queryParams(String url) {
+        java.util.Map<String, String> out = new java.util.LinkedHashMap<>();
+        try {
+            String q = Uri.parse(url).getEncodedQuery();
+            if (q == null) return out;
+            for (String part : q.split("&")) {
+                int eq = part.indexOf('=');
+                if (eq <= 0) continue;
+                out.put(part.substring(0, eq).toLowerCase(Locale.ROOT), part.substring(eq + 1));
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private static boolean isIdentityParam(String k) {
+        return k.matches("ep|episode|nid|id|vid|video|vod|movie|media|content|asset|"
+                + "stream|sid|source|line|part|seq|num|index|file|path|url");
+    }
+
+    private static boolean hasQueryIdentity(String url) {
+        for (String k : queryParams(url).keySet()) if (isIdentityParam(k)) return true;
+        return false;
+    }
+
+    /** host/query 身份门：身份参数任一在场须双边同值（缺失即不关联）；token 类挥发参数不比。 */
+    private static boolean assocHostQuery(String variant, String stream) {
+        java.util.Map<String, String> vq = queryParams(variant);
+        java.util.Map<String, String> sq = queryParams(stream);
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        keys.addAll(vq.keySet());
+        keys.addAll(sq.keySet());
+        for (String k : keys) {
+            if (!isIdentityParam(k)) continue;
+            String vv = vq.get(k), sv = sq.get(k);
+            if (vv == null || sv == null || !vv.equals(sv)) return false;
+        }
+        return true;
     }
 
     /** 2026-11-29 B：urlset 等价判定（纯字符串，不联网）。masterPath 须是 ≥2 档的 urlset；streamPath 为 urlset 或「编号-档位.mp4」。 */
@@ -758,10 +861,103 @@ public final class PushMultiRes {
         }
     }
 
-    private static String headerSetName(int i, int n) {
-        if (n == 3) return i == 0 ? "原样嗅到的头" : (i == 1 ? "Referer=当前页" : "不带 Referer");
-        if (i == n - 1) return "不带 Referer";
-        return i == 0 ? "原样嗅到的头" : "Referer=当前页";
+
+    /** youzidj v3 诊断：只记 cookie 名。 */
+    private static String cookieNamesOf(Map<String, String> set) {
+        if (set == null) return "(无)";
+        for (Map.Entry<String, String> e : set.entrySet()) {
+            if (e.getKey() == null || !e.getKey().equalsIgnoreCase("Cookie")
+                    || TextUtils.isEmpty(e.getValue())) continue;
+            StringBuilder sb = new StringBuilder();
+            for (String part : e.getValue().split(";")) {
+                int eq = part.indexOf('=');
+                if (eq <= 0) continue;
+                if (sb.length() > 0) sb.append(",");
+                sb.append(part.substring(0, eq).trim());
+            }
+            return sb.length() == 0 ? "(无)" : sb.toString();
+        }
+        return "(无)";
+    }
+
+    /** youzidj v3（审计 P1-2 部分）：候选主清单跨注册域时不带 Cookie/Authorization；
+     * 播放器分片 per-host 过滤不在本包文件面，README 列残留。 */
+    private static Map<String, String> stripCrossHostCreds(Map<String, String> headers, String from, String to) {
+        if (headers == null || headers.isEmpty()) return headers;
+        String fh = hostOf(from), th = hostOf(to);
+        // youzidj v11 P1-8：https → http 降级同剥 Cookie/Authorization（Secure 不明文外送）。
+        boolean downgrade = from != null && from.regionMatches(true, 0, "https://", 0, 8)
+                && to != null && to.regionMatches(true, 0, "http://", 0, 7);
+        if (!downgrade && fh != null && fh.equalsIgnoreCase(th)) return headers;
+        if (!downgrade && fh != null && th != null && strictRegistrable(fh).equals(strictRegistrable(th))
+                && !fh.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")) return headers;
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            String k = e.getKey();
+            if (k != null && (k.equalsIgnoreCase("Cookie") || k.equalsIgnoreCase("Authorization")
+                    || k.equalsIgnoreCase("Proxy-Authorization"))) continue;
+            out.put(k, e.getValue());
+        }
+        return out;
+    }
+
+    private static String hostOf(String url) {
+        try { return Uri.parse(url).getHost(); } catch (Throwable t) { return null; }
+    }
+
+    // youzidj v11 P1-9：私有后缀表补全（pages.dev/workers.dev/cloudfront.net/
+    // firebaseapp.com/azurewebsites.net/b-cdn.net/web.app 等）+ s3 regional/website
+    // 形 + 省域 *.ah.cn 形 + 尾点归一；表外未知多级后缀仍按两段判（残留见 README，
+    // 非完整 PSL）。异租户不合并页面 cookie、不保留整套头。
+    private static String strictRegistrable(String host) {
+        if (host == null) return "";
+        host = host.toLowerCase(java.util.Locale.US).replaceAll("\\.+$", "");
+        String[] p = host.split("\\.");
+        if (p.length < 2) return host;
+        // s3 形：bucket.s3.amazonaws.com / bucket.s3.<region>.amazonaws.com /
+        // bucket.s3-website[-.]<region>.amazonaws.com 均以 bucket 为租户段；
+        // s3.<region>.amazonaws.com（path-style 桶在路径里）整 host 为注册域。
+        for (int i = 1; i < p.length - 1; i++) {
+            if (p[i].equals("s3") || p[i].startsWith("s3-website")) {
+                StringBuilder sb = new StringBuilder(p[i - 1]);
+                for (int j = i; j < p.length; j++) sb.append('.').append(p[j]);
+                return sb.toString();
+            }
+        }
+        if (p[0].equals("s3") && p.length >= 4) return host;
+        String last2 = p[p.length - 2] + "." + p[p.length - 1];
+        boolean multi = (",github.io,gitlab.io,appspot.com,amazonaws.com,herokuapp.com,"
+                + "netlify.app,vercel.app,blogspot.com,wordpress.com,pages.dev,workers.dev,"
+                + "cloudfront.net,firebaseapp.com,azurewebsites.net,b-cdn.net,web.app,r2.dev,"
+                + "deno.dev,fly.dev,onrender.com,railway.app,glitch.me,repl.co,replit.dev,"
+                + "hf.space,streamlit.app,bitbucket.io,gitbook.io,readthedocs.io,surge.sh,"
+                + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg,").contains("," + last2 + ",")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"))
+                || (p[p.length - 1].equals("cn") && p[p.length - 2].matches("ah|bj|cq|fj|gd|gs|gx|gz|ha|hb|he|hi|hl|hn|jl|js|jx|ln|nm|nx|qh|sc|sd|sh|sn|sx|tj|xj|xz|yn|zj|hk|mo|tw"));
+        if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
+        return last2;
+    }
+
+    /** youzidj 修：选中头按结构命名（去重后套数/次序不定，按位置猜名会记错日志）。 */
+    private static String headerSetName(Map<String, String> set) {
+        boolean ref = false;
+        boolean cookie = false;
+        if (set != null) for (String k : set.keySet()) {
+            if (k == null) continue;
+            if (k.equalsIgnoreCase("Referer")) ref = true;
+            if (k.equalsIgnoreCase("Cookie")) cookie = true;
+        }
+        if (ref && cookie) return "Referer+Cookie";
+        if (ref) return "Referer=当前页";
+        if (cookie) return "Cookie 不带 Referer";
+        return "不带 Referer/Cookie";
+    }
+
+    /** youzidj 修：401/403 且正文不是清单（凭证缺失/过期形）。网络失败 code=-1 不算。 */
+    private static boolean isAuthFail(Fetched f) {
+        return f != null && (f.code == 401 || f.code == 403)
+                && (f.text == null || !f.text.trim().startsWith("#EXTM3U"));
     }
 
     private static Fetched fetch(String url, Map<String, String> headers) {

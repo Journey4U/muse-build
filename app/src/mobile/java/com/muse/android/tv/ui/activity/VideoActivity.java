@@ -1748,6 +1748,25 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     }
 
 
+    // youzidj v18：推送切集交付后确保自动播放——后台浏览器曾抢音频焦点把播放器
+    // 暂停在播放图标态；起播后 0.9/2.6 秒复核，未在播且仍是本单则补 play()。
+    // 只对推送源、seq 守卫防旧单误触新集；用户此后手动暂停不受影响（窗口外）。
+    private void ensurePushAutoPlay(int seq) {
+        if (!SiteApi.PUSH.equals(getKey())) return;
+        Runnable r = () -> {
+            if (seq != mWebResolveSeq || isHostFinishing()) return;
+            try {
+                if (!player().isEmpty() && !player().isPlaying() && !isEnded()) controller().play();
+            } catch (Throwable ignored) {
+            }
+        };
+        try {
+            mBinding.getRoot().postDelayed(r, 900);
+            mBinding.getRoot().postDelayed(r, 2600);
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public void startPlayback(Result result, boolean useParse, long startPositionMs, MediaMetadata metadata) {
         String url = result.getUrl().v();
@@ -1774,6 +1793,15 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         }
         mWebEpHeaders = Collections.emptyMap();
         mWebSniffPage = null;
+        // youzidj v3：推送落地现取 cookie——WPA 头若在 grant 种下前捕获/为空，
+        // 落地时刻 jar 已有凭证时在此补齐（账号+grant 两 cookie 须同带）。
+        if (SiteApi.PUSH.equals(getKey()) && url != null && url.startsWith("http")) {
+            Map<String, String> landed = withFreshWebCookie(result.getHeader(), url,
+                    getIntent().getStringExtra("browserPage"));
+            if (!landed.isEmpty()) result.setHeader(landed);
+            com.github.catvod.crawler.DebugLogStore.add(com.github.catvod.crawler.diagnostics.LogCategory.PLAY,
+                    "Video", "youzidj v4 落地头 cookie 名=" + webCookieNames(landed.get("Cookie")) , false);
+        }
         final int seq = ++mWebResolveSeq;
         // push v45/v27：网页源（全局搜索结果）走 WebView 嗅探解出的地址，交播放器前同样升级多画质；其他源清掉标记、行为不变。
         try {
@@ -1805,7 +1833,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                 public void onFailed() {
                     if (isHostFinishing() || seq != mWebResolveSeq) return;
                     mWebSniffPage = page;
-                    startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                    startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                 }
             });
             return;
@@ -1830,30 +1858,54 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                         public void onResolved(String stream, Map<String, String> headers) {
                             if (isHostFinishing() || seq != mWebResolveSeq) return;
                             result.setUrl(stream);
+                            headers = withFreshWebCookie(headers, stream, stalePage);
                             if (headers != null && !headers.isEmpty()) {
                                 if (result.getHeader().isEmpty()) result.setHeader(new LinkedHashMap<>(headers));
                                 else result.getHeader().putAll(headers);
                             }
-                            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                         }
 
                         @Override
                         public void onFailed() {
                             if (isHostFinishing() || seq != mWebResolveSeq) return;
-                            PushMultiRes.note("推送落地：播放页现解失败，照原地址播放");
-                            applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
-                            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                            // youzidj v8 P2-5：未点播集无 grant 时 HTTP 现解必 403——改走后台浏览器
+                            // 点播种 grant 后 decl 交付；浏览器已关/失败才照原地址播放，不静默死等。
+                            PushMultiRes.note("推送落地：播放页现解失败，改后台浏览器点播现解");
+                            boolean requested = WebPlayActivity.requestBrowserPageResolve(stalePage, new WebPlayActivity.BrowserResolveCallback() {
+                                @Override
+                                public void onStream(String stream, Map<String, String> headers) {
+                                    if (isHostFinishing() || seq != mWebResolveSeq) return;
+                                    result.setUrl(stream);
+                                    headers = withFreshWebCookie(headers, stream, stalePage);
+                                    if (headers != null && !headers.isEmpty()) {
+                                        if (result.getHeader().isEmpty()) result.setHeader(new LinkedHashMap<>(headers));
+                                        else result.getHeader().putAll(headers);
+                                    }
+                                    startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
+                                }
+                                @Override
+                                public void onFailed() {
+                                    if (isHostFinishing() || seq != mWebResolveSeq) return;
+                                    applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                                    startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
+                                }
+                            });
+                            if (!requested) {
+                                applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                                startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
+                            }
                         }
                     });
                     return;
                 }
                 if (!TextUtils.isEmpty(upgraded) && !upgraded.equals(url)) result.setUrl(upgraded);
                 applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
-                startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+                startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
             });
             return;
         }
-        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+        startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
     }
 
     /** 2026-11-30 A：推送地址被判失效时要现解的播放页——当前集的播放页地址（没有当前集时用推送来的 browserPage）；不是网页地址或与推送地址相同返回 null。 */
@@ -1879,11 +1931,146 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         }
     }
 
+    /**
+     * youzidj 修（2026-12-13，通用不认站名）：现解/切集交付头现取浏览器 Cookie——HTTP 解析器
+     * 解出的流地址若靠浏览器 grant cookie 才放行（凭证类站点），解析器头里没有这份 cookie；
+     * 交付时刻从 CookieManager 按流地址现取（流 host 的 cookie 恒可送该 host；页面 host 与
+     * 流 host 同域/互为子域时合并页面 cookie，跨站不合并页面登录态），新鲜值按名覆盖旧值。
+     * 浏览器已种下该集 grant 时切集即带对 cookie；浏览器从未点播该集时 jar 里没有凭证，
+     * 本函数变不出凭证（残留见包 README）。解析器自带 cookie 不删（来源不明，不外送判定不做）。
+     */
+    private static Map<String, String> withFreshWebCookie(Map<String, String> headers, String stream, String page) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (headers != null) out.putAll(headers);
+        try {
+            if (TextUtils.isEmpty(stream)) return out;
+            String streamCk = webCookieAncestors(stream);
+            String pageCk = TextUtils.isEmpty(page) ? null : webCookieAncestors(page);
+            String sh = Uri.parse(stream).getHost();
+            String ph = TextUtils.isEmpty(page) ? null : Uri.parse(page).getHost();
+            // youzidj v3：严格同站（含兄弟子域）合并页面 cookie，异租户/异 IP 不合并。
+            // youzidj v11 P1-8：https 页 → http 流不合并页面 cookie（Secure 不明文外送）。
+            boolean downgrade = page != null && page.regionMatches(true, 0, "https://", 0, 8)
+                    && stream.regionMatches(true, 0, "http://", 0, 7);
+            boolean related = !downgrade && strictWebCookieSite(sh, ph);
+            String fresh = related && !TextUtils.isEmpty(pageCk)
+                    ? mergeWebCookieStrings(pageCk, streamCk) : streamCk;
+            // youzidj v9 P1-3：旧 Cookie 一律剥离，只带严门合并结果（跨站/异租户不外送页面登录态；
+            // 已点播 grant 在严门结果内同带）。fresh 为空则不带 Cookie，不回落旧头。
+            Iterator<Map.Entry<String, String>> it = out.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, String> e = it.next();
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase("Cookie")) it.remove();
+            }
+            if (!TextUtils.isEmpty(fresh)) out.put("Cookie", fresh);
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private static String mergeWebCookieStrings(String base, String override) {
+        LinkedHashMap<String, String> map = new LinkedHashMap<>();
+        for (String src : new String[]{base, override}) {
+            if (src == null) continue;
+            for (String part : src.split(";")) {
+                String p = part.trim();
+                int eq = p.indexOf('=');
+                if (eq <= 0) continue;
+                map.put(p.substring(0, eq).trim(), p);
+            }
+        }
+        return String.join("; ", map.values());
+    }
+
+    /** youzidj v3：VA 侧严格同站（与 WPA strictCookieSite 同口径）+ 路径祖先 cookie 并集。 */
+    private static boolean strictWebCookieSite(String a, String b) {
+        if (a == null || b == null) return false;
+        a = a.toLowerCase(Locale.US); b = b.toLowerCase(Locale.US);
+        if (a.equals(b)) return true;
+        if (a.matches("\\d+\\.\\d+\\.\\d+\\.\\d+") || b.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")
+                || a.contains(":") || b.contains(":")) return false;
+        return strictWebRegistrable(a).equals(strictWebRegistrable(b));
+    }
+
+    // youzidj v11 P1-9：私有后缀表补全（pages.dev/workers.dev/cloudfront.net/
+    // firebaseapp.com/azurewebsites.net/b-cdn.net/web.app 等）+ s3 regional/website
+    // 形 + 省域 *.ah.cn 形 + 尾点归一；表外未知多级后缀仍按两段判（残留见 README，
+    // 非完整 PSL）。异租户不合并页面 cookie、不保留整套头。
+    private static String strictWebRegistrable(String host) {
+        if (host == null) return "";
+        host = host.toLowerCase(java.util.Locale.US).replaceAll("\\.+$", "");
+        String[] p = host.split("\\.");
+        if (p.length < 2) return host;
+        // s3 形：bucket.s3.amazonaws.com / bucket.s3.<region>.amazonaws.com /
+        // bucket.s3-website[-.]<region>.amazonaws.com 均以 bucket 为租户段；
+        // s3.<region>.amazonaws.com（path-style 桶在路径里）整 host 为注册域。
+        for (int i = 1; i < p.length - 1; i++) {
+            if (p[i].equals("s3") || p[i].startsWith("s3-website")) {
+                StringBuilder sb = new StringBuilder(p[i - 1]);
+                for (int j = i; j < p.length; j++) sb.append('.').append(p[j]);
+                return sb.toString();
+            }
+        }
+        if (p[0].equals("s3") && p.length >= 4) return host;
+        String last2 = p[p.length - 2] + "." + p[p.length - 1];
+        boolean multi = (",github.io,gitlab.io,appspot.com,amazonaws.com,herokuapp.com,"
+                + "netlify.app,vercel.app,blogspot.com,wordpress.com,pages.dev,workers.dev,"
+                + "cloudfront.net,firebaseapp.com,azurewebsites.net,b-cdn.net,web.app,r2.dev,"
+                + "deno.dev,fly.dev,onrender.com,railway.app,glitch.me,repl.co,replit.dev,"
+                + "hf.space,streamlit.app,bitbucket.io,gitbook.io,readthedocs.io,surge.sh,"
+                + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg,").contains("," + last2 + ",")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"))
+                || (p[p.length - 1].equals("cn") && p[p.length - 2].matches("ah|bj|cq|fj|gd|gs|gx|gz|ha|hb|he|hi|hl|hn|jl|js|jx|ln|nm|nx|qh|sc|sd|sh|sn|sx|tj|xj|xz|yn|zj|hk|mo|tw"));
+        if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
+        return last2;
+    }
+
+    private static String webCookieAncestors(String url) {
+        String merged = null;
+        try {
+            Uri u = Uri.parse(url);
+            if (u.getScheme() == null || u.getHost() == null)
+                return android.webkit.CookieManager.getInstance().getCookie(url);
+            String origin = u.getScheme() + "://" + u.getHost() + (u.getPort() > 0 ? ":" + u.getPort() : "");
+            java.util.List<String> paths = new java.util.ArrayList<>();
+            paths.add("/");
+            StringBuilder cur = new StringBuilder();
+            int depth = 0;
+            for (String seg : (u.getPath() == null ? "/" : u.getPath()).split("/")) {
+                if (seg.isEmpty()) continue;
+                if (++depth > 16) break; // youzidj v4：祖先枚举深度上限
+                cur.append("/").append(seg);
+                paths.add(cur + "/");
+            }
+            paths.add(url);
+            for (String pth : paths) {
+                String ck = android.webkit.CookieManager.getInstance()
+                        .getCookie(pth.startsWith("http") ? pth : origin + pth);
+                if (!TextUtils.isEmpty(ck)) merged = mergeWebCookieStrings(merged, ck);
+            }
+        } catch (Throwable ignored) {
+        }
+        return merged;
+    }
+
+    private static String webCookieNames(String cookie) {
+        if (TextUtils.isEmpty(cookie)) return "(无)";
+        StringBuilder sb = new StringBuilder();
+        for (String part : cookie.split(";")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            if (sb.length() > 0) sb.append(",");
+            sb.append(part.substring(0, eq).trim());
+        }
+        return sb + " len=" + cookie.length();
+    }
+
     /** push v45/v27：网页源解出的地址起播前升级多画质（同推送 v43/v25 的 PushMultiRes；失败/非 m3u8 照原地址）。 */
     private void startWebMultiRes(Result result, boolean useParse, long startPositionMs, MediaMetadata metadata, int seq) {
         String u = result.getUrl().v();
         if (u == null || !(u.startsWith("http://") || u.startsWith("https://"))) {
-            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
             return;
         }
         showProgress();
@@ -1891,7 +2078,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
             if (isHostFinishing() || seq != mWebResolveSeq) return;
             if (!TextUtils.isEmpty(upgraded) && !upgraded.equals(u)) result.setUrl(upgraded);
             applyPushHeaders(result, PushMultiRes.chosenHeaders(u));
-            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata);
+            startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
         });
     }
 
@@ -1926,7 +2113,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                     hideProgress();
                     // push v6 Layer 1：解析中用户已切走别的集时不回切；已选中的集只重跑 playEpisode，不重进 selectEpisode。
                     if (isHostFinishing() || !episode.isSelected()) return;
-                    mWebEpHeaders = headers == null ? Collections.emptyMap() : headers;
+                    mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
                     episode.setUrl(url);
                     mVod.playResolvedEpisode(episode);
                 }
@@ -1935,7 +2122,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                 public void onFailed() {
                     mBrowserResolveCallback = null;
                     hideProgress();
-                    if (isHostFinishing()) return;
+                    if (isHostFinishing() || !episode.isSelected()) return;
                     Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
                 }
             };
@@ -1949,19 +2136,75 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         }
         showProgress();
         Notify.show(getString(R.string.browser_resolving_episode, episode.getName()));
+        // youzidj v11 切集路由：已知 decl/凭证形时后台浏览器 seeding 先行、
+        // HttpResolver 并行，先解出者交付（HTTP 先出取消 seeding 单；HTTP
+        // 403 失败时 seeding 已在途，grant 就绪后 decl 自动交付，不等用户
+        // 重点、不再串行等 HTTP 全败才导航）。非 decl 形维持原串行兜底。
+        final java.util.concurrent.atomic.AtomicBoolean raceDone = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean httpFailed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean browserFailed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<WebPlayActivity.BrowserResolveCallback> seedCb =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final boolean declForm = WebPlayActivity.hasDeclCredentialForm();
+        if (declForm && !TextUtils.isEmpty(episode.getPageUrl())) {
+            WebPlayActivity.BrowserResolveCallback pageCb = new WebPlayActivity.BrowserResolveCallback() {
+                @Override
+                public void onStream(String url, Map<String, String> headers) {
+                    mBrowserResolveCallback = null;
+                    if (isHostFinishing() || !episode.isSelected()) return;
+                    if (!raceDone.compareAndSet(false, true)) return;
+                    hideProgress();
+                    mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
+                    episode.setUrl(url);
+                    mVod.playResolvedEpisode(episode);
+                }
+
+                @Override
+                public void onFailed() {
+                    mBrowserResolveCallback = null;
+                    browserFailed.set(true);
+                    // youzidj v11 P1-6 同口径：旧集失败回调不打扰当前新集。
+                    if (isHostFinishing() || !episode.isSelected() || raceDone.get()) return;
+                    if (httpFailed.get() && raceDone.compareAndSet(false, true)) {
+                        hideProgress();
+                        Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                    }
+                }
+            };
+            seedCb.set(pageCb);
+            mBrowserResolveCallback = pageCb;
+            if (!WebPlayActivity.requestBrowserPageResolve(episode.getPageUrl(), pageCb)) {
+                mBrowserResolveCallback = null;
+                seedCb.set(null);
+                browserFailed.set(true);
+            }
+        }
         HttpEpisodeResolver.resolveFresh(this, episode.getPageUrl(), getIntent().getStringExtra("browserOrigin"), getIntent().getStringExtra("browserVid"), new HttpEpisodeResolver.Callback() {
             @Override
             public void onResolved(String url, Map<String, String> headers) {
-                hideProgress();
-                // push v6 Layer 1：解析中用户已切走别的集时不回切；已选中的集只重跑 playEpisode，不重进 selectEpisode（重进会再写一次历史，旧集位置污染新集槽）。
                 if (isHostFinishing() || !episode.isSelected()) return;
-                mWebEpHeaders = headers == null ? Collections.emptyMap() : headers;
+                if (!raceDone.compareAndSet(false, true)) return;
+                hideProgress();
+                if (seedCb.get() != null) WebPlayActivity.cancelBrowserResolve(seedCb.get());
+                mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
                 episode.setUrl(url);
                 mVod.playResolvedEpisode(episode);
             }
 
             @Override
             public void onFailed() {
+                httpFailed.set(true);
+                // youzidj v11：已切走别的集时旧回调不导航旧集页、不弹 toast。
+                if (isHostFinishing() || !episode.isSelected() || raceDone.get()) return;
+                if (declForm) {
+                    // seeding 已先行在途：等它交付/失败，不重复起第二单。
+                    if (seedCb.get() != null && !browserFailed.get()) return;
+                    if (raceDone.compareAndSet(false, true)) {
+                        hideProgress();
+                        Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                    }
+                    return;
+                }
                 // push v19 (B)：HTTP 解析失败兜底走后台浏览器——浏览器跑站方 JS 能解出
                 // 解析器解不出的流（枫叶 parse 回 HTML 播放器页、纯 HTTP 解不出，report18 §9）。
                 // 注意：探针表里的非当前集 url 为空、播放页地址在 pageUrl（applyBrowserLines/
@@ -1975,9 +2218,8 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                         public void onStream(String url, Map<String, String> headers) {
                             mBrowserResolveCallback = null;
                             hideProgress();
-                            // push v6 Layer 1：解析中用户已切走别的集时不回切；已选中的集只重跑 playEpisode，不重进 selectEpisode。
                             if (isHostFinishing() || !episode.isSelected()) return;
-                            mWebEpHeaders = headers == null ? Collections.emptyMap() : headers;
+                            mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
                             episode.setUrl(url);
                             mVod.playResolvedEpisode(episode);
                         }
@@ -1986,7 +2228,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                         public void onFailed() {
                             mBrowserResolveCallback = null;
                             hideProgress();
-                            if (isHostFinishing()) return;
+                            if (isHostFinishing() || !episode.isSelected()) return;
                             Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
                         }
                     };
@@ -2023,17 +2265,39 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
             public void onResolved(String url, Map<String, String> headers) {
                 hideProgress();
                 if (isHostFinishing() || !episode.isSelected()) return;
-                mWebEpHeaders = headers == null ? Collections.emptyMap() : headers;
+                mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
                 episode.setUrl(url);
                 mVod.selectEpisode(episode);
             }
 
             @Override
             public void onFailed() {
-                hideProgress();
-                if (isHostFinishing()) return;
-                Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
-                mVod.playbackError(errorMsg);
+                // youzidj v11 P1-6：报错恢复旧回调先查 isSelected——恢复窗口内
+                // 用户已切新集时，不导航旧集页、不对新集 reset/fallback。
+                if (isHostFinishing() || !episode.isSelected()) return;
+                // youzidj v8 P2-5：报错恢复 HTTP 现解失败改后台浏览器点播种 grant 再交付。
+                boolean requested = WebPlayActivity.requestBrowserPageResolve(episode.getPageUrl(), new WebPlayActivity.BrowserResolveCallback() {
+                    @Override
+                    public void onStream(String url, Map<String, String> headers) {
+                        hideProgress();
+                        if (isHostFinishing() || !episode.isSelected()) return;
+                        mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
+                        episode.setUrl(url);
+                        mVod.selectEpisode(episode);
+                    }
+                    @Override
+                    public void onFailed() {
+                        hideProgress();
+                        if (isHostFinishing() || !episode.isSelected()) return;
+                        Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                        mVod.playbackError(errorMsg);
+                    }
+                });
+                if (!requested) {
+                    hideProgress();
+                    Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                    mVod.playbackError(errorMsg);
+                }
             }
         });
         return true;
@@ -2225,6 +2489,10 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         // WPA isPushStreamUrl、控制器 isPushDirectStream 同口径）。
         if (java.util.regex.Pattern.compile("[\\x00-\\x20\\x7f\\\\]").matcher(u).find()) return false;
         if (isEncodedPathMediaQuery(u)) return false;
+        // youzidj v5：init/编号分片/.m4s 段不是可播直链（与 WPA isPushStreamUrl 同口径）。
+        { String pth = u.split("[?#]")[0].replaceAll("/+$", ""); String bn = pth.substring(pth.lastIndexOf('/') + 1).replaceAll("%(22|27)$", "");
+          try { bn = java.net.URLDecoder.decode(bn, "UTF-8"); } catch (Throwable ignored) {}
+          if (bn.matches("((.*[-_])?init([0-9]+p?|[._-].*)?|(seg|segment|chunk|frag|fragment|part)[._-]?[0-9]+([._-].*)?)\\.(mp4|m4s|m4v|ts|webm|mkv|mov|flv)") || bn.endsWith(".m4s")) return false; }
         return java.util.regex.Pattern.compile("\\.(?:m3u8|mp4|mkv|ts|flv|mov|webm|m4s|mpd)(?:$|[?#&]|%22|%27|\\\"|')").matcher(u).find();
     }
 
