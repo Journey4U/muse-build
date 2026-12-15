@@ -431,6 +431,10 @@ public class VodPlaybackController {
         if (!u.startsWith("http://") && !u.startsWith("https://")) return false;
         if (java.util.regex.Pattern.compile("[\\x00-\\x20\\x7f\\\\]").matcher(u).find()) return false;
         if (isEncodedPathMediaQuery(u)) return false;
+        // youzidj v5：init/编号分片/.m4s 段不是可播直链（与 WPA/VA 同口径）。
+        { String pth = u.split("[?#]")[0].replaceAll("/+$", ""); String bn = pth.substring(pth.lastIndexOf('/') + 1).replaceAll("%(22|27)$", "");
+          try { bn = java.net.URLDecoder.decode(bn, "UTF-8"); } catch (Throwable ignored) {}
+          if (bn.matches("((.*[-_])?init([0-9]+p?|[._-].*)?|(seg|segment|chunk|frag|fragment|part)[._-]?[0-9]+([._-].*)?)\\.(mp4|m4s|m4v|ts|webm|mkv|mov|flv)") || bn.endsWith(".m4s")) return false; }
         return java.util.regex.Pattern.compile("\\.(?:m3u8|mp4|mkv|ts|flv|mov|webm|m4s|mpd)(?:$|[?#&]|%22|%27|\\\"|')").matcher(u).find();
     }
 
@@ -819,10 +823,63 @@ public class VodPlaybackController {
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("Referer", pageUrl);
         headers.put("User-Agent", com.muse.android.tv.api.loader.HttpEpisodeResolver.nativeUa());
-        String cookie = probeCookie(streamUrl);
-        if (TextUtils.isEmpty(cookie)) cookie = probeCookie(pageUrl);
+        // youzidj v3/v4：严格同站才流+页 cookie 合并（账号 cookie 在页路径、grant 在流路径，
+        // either/or 取法缺一即 403）；非严格同站只取流 cookie，页面登录态不外送。
+        String streamCk = probeCookieAncestors(streamUrl);
+        String sh = probeHostOf(streamUrl), ph = probeHostOf(pageUrl);
+        // youzidj v11 P1-8：https 页 → http 流不合并页面 cookie。
+        boolean downgrade = pageUrl != null && pageUrl.regionMatches(true, 0, "https://", 0, 8)
+                && streamUrl != null && streamUrl.regionMatches(true, 0, "http://", 0, 7);
+        String cookie = !downgrade && probeStrictCookieSite(sh, ph)
+                ? mergeProbeCookies(probeCookieAncestors(pageUrl), streamCk) : streamCk;
         if (!TextUtils.isEmpty(cookie)) headers.put("Cookie", cookie);
         return headers;
+    }
+
+
+    /** youzidj v4：控制器探活严格同站门（同 WPA strictCookieSite 口径）——非严格同站
+     * 只取流 cookie（流+路径祖先并集保留），页面 cookie 不合并，登录态不外送流 host。 */
+    private static boolean probeStrictCookieSite(String a, String b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
+        a = a.toLowerCase(Locale.US); b = b.toLowerCase(Locale.US);
+        if (a.equals(b)) return true;
+        if (a.matches("\\d+\\.\\d+\\.\\d+\\.\\d+") || b.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")
+                || a.contains(":") || b.contains(":")) return false;
+        return probeStrictRegistrable(a).equals(probeStrictRegistrable(b));
+    }
+
+    // youzidj v11 P1-9：私有后缀表补全（pages.dev/workers.dev/cloudfront.net/
+    // firebaseapp.com/azurewebsites.net/b-cdn.net/web.app 等）+ s3 regional/website
+    // 形 + 省域 *.ah.cn 形 + 尾点归一；表外未知多级后缀仍按两段判（残留见 README，
+    // 非完整 PSL）。异租户不合并页面 cookie、不保留整套头。
+    private static String probeStrictRegistrable(String host) {
+        if (host == null) return "";
+        host = host.toLowerCase(java.util.Locale.US).replaceAll("\\.+$", "");
+        String[] p = host.split("\\.");
+        if (p.length < 2) return host;
+        // s3 形：bucket.s3.amazonaws.com / bucket.s3.<region>.amazonaws.com /
+        // bucket.s3-website[-.]<region>.amazonaws.com 均以 bucket 为租户段；
+        // s3.<region>.amazonaws.com（path-style 桶在路径里）整 host 为注册域。
+        for (int i = 1; i < p.length - 1; i++) {
+            if (p[i].equals("s3") || p[i].startsWith("s3-website")) {
+                StringBuilder sb = new StringBuilder(p[i - 1]);
+                for (int j = i; j < p.length; j++) sb.append('.').append(p[j]);
+                return sb.toString();
+            }
+        }
+        if (p[0].equals("s3") && p.length >= 4) return host;
+        String last2 = p[p.length - 2] + "." + p[p.length - 1];
+        boolean multi = (",github.io,gitlab.io,appspot.com,amazonaws.com,herokuapp.com,"
+                + "netlify.app,vercel.app,blogspot.com,wordpress.com,pages.dev,workers.dev,"
+                + "cloudfront.net,firebaseapp.com,azurewebsites.net,b-cdn.net,web.app,r2.dev,"
+                + "deno.dev,fly.dev,onrender.com,railway.app,glitch.me,repl.co,replit.dev,"
+                + "hf.space,streamlit.app,bitbucket.io,gitbook.io,readthedocs.io,surge.sh,"
+                + "co.uk,org.uk,ac.uk,com.cn,net.cn,org.cn,gov.cn,edu.cn,co.jp,com.au,"
+                + "net.au,org.au,com.hk,com.tw,co.kr,com.sg,").contains("," + last2 + ",")
+                || (p[p.length - 1].length() == 2 && p[p.length - 2].matches("co|com|org|net|ac|gov|edu|ne|or|go|sch|mil|me|ltd|plc|nhs|police|mod|gob|gen|nom|ind|emp|firm|info|k12|lg|parliament"))
+                || (p[p.length - 1].equals("cn") && p[p.length - 2].matches("ah|bj|cq|fj|gd|gs|gx|gz|ha|hb|he|hi|hl|hn|jl|js|jx|ln|nm|nx|qh|sc|sd|sh|sn|sx|tj|xj|xz|yn|zj|hk|mo|tw"));
+        if (multi) return p.length >= 3 ? p[p.length - 3] + "." + last2 : host;
+        return last2;
     }
 
     private static String probeCookie(String url) {
@@ -831,6 +888,46 @@ public class VodPlaybackController {
         } catch (Throwable t) {
             return "";
         }
+    }
+
+    private static String probeCookieAncestors(String url) {
+        String merged = null;
+        try {
+            android.net.Uri u = android.net.Uri.parse(url);
+            if (u.getScheme() == null || u.getHost() == null) return probeCookie(url);
+            String origin = u.getScheme() + "://" + u.getHost() + (u.getPort() > 0 ? ":" + u.getPort() : "");
+            java.util.List<String> paths = new java.util.ArrayList<>();
+            paths.add("/");
+            StringBuilder cur = new StringBuilder();
+            int depth = 0;
+            for (String seg : (u.getPath() == null ? "/" : u.getPath()).split("/")) {
+                if (seg.isEmpty()) continue;
+                if (++depth > 16) break; // youzidj v4：祖先枚举深度上限
+                cur.append("/").append(seg);
+                paths.add(cur + "/");
+            }
+            paths.add(url);
+            for (String pth : paths) {
+                String ck = probeCookie(pth.startsWith("http") ? pth : origin + pth);
+                if (!TextUtils.isEmpty(ck)) merged = mergeProbeCookies(merged, ck);
+            }
+        } catch (Throwable ignored) {
+        }
+        return merged == null ? "" : merged;
+    }
+
+    private static String mergeProbeCookies(String base, String override) {
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        for (String src : new String[]{base, override}) {
+            if (TextUtils.isEmpty(src)) continue;
+            for (String part : src.split(";")) {
+                String p = part.trim();
+                int eq = p.indexOf('=');
+                if (eq <= 0) continue;
+                map.put(p.substring(0, eq).trim(), p);
+            }
+        }
+        return String.join("; ", map.values());
     }
 
     /**
