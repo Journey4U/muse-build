@@ -1247,6 +1247,29 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
             mVod.selectEpisode(episode);
             return true;
         }
+        // gaze 类修：面板身份集报错恢复走后台浏览器按面板点集取新鲜流，不走 HTTP 解析器。
+        if (episode.getBrowserId() != null && episode.getBrowserId().startsWith("musepnl")) {
+            showProgress();
+            Notify.show(getString(R.string.browser_resolving_episode, episode.getName()));
+            boolean requested = WebPlayActivity.requestBrowserEpisodeClick(episode.getBrowserId(),
+                    flag == null ? "" : flag.getFlag(), episode.getName(), new WebPlayActivity.BrowserEpisodeCallback() {
+                        @Override public void onResolved(String url, Map<String, String> headers) {
+                            hideProgress();
+                            if (isHostFinishing() || !episode.isSelected()) return;
+                            mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
+                            episode.setUrl(url);
+                            mVod.selectEpisode(episode);
+                        }
+                        @Override public void onFailed() {
+                            hideProgress();
+                            if (isHostFinishing() || !episode.isSelected()) return;
+                            Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                            mVod.playbackError(errorMsg);
+                        }
+                    });
+            if (!requested) { hideProgress(); return false; }
+            return true;
+        }
         if (TextUtils.isEmpty(episode.getPageUrl())) return false;
         // push v11 A2：先清本集解析缓存再重取——缓存里是旧签名地址，不清就等于原地重播过期流。
         HttpEpisodeResolver.invalidateForRetry(episode.getPageUrl(), getIntent().getStringExtra("browserOrigin"), getIntent().getStringExtra("browserVid"));
