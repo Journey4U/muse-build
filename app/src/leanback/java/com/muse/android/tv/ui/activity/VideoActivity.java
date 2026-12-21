@@ -1248,7 +1248,7 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
     /** push v2：浏览器待解析集（url 为空、pageUrl 为播放页地址）——走纯 HTTP 解析器取直链，解析成功后把直链写回该集并续播。 */
     /** 加密清单类（只能浏览器播放）与普通解析失败分开提示，不报空地址。 */
     private void showResolveFailed(Episode episode) {
-        if (WebPlayActivity.consumeBrowserOnly(episode.getPageUrl(), episode.getBrowserEpId()))
+        if (WebPlayActivity.consumeBrowserOnly(episode.getPageUrl(), episode.getBrowserId()))
             Notify.show("此线路为加密清单，只能在浏览器内播放，请换其他线路");
         else
             Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
