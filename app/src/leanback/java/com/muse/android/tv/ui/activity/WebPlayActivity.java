@@ -2374,6 +2374,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 // push v8：探针黑名单里的广告流不记为候选（只不记、不拦截；浏览器里广告照常放）。
                 // 十修：嗅流 Referer 是可识别的另一部片的播放/详情页时，这是旧播放器迟到请求，
                 // 不许锚到当前页（锚了就推旧片）；顺带在主线程核对当前地址，SPA 换片漏检时补清状态。
+                noteResolveSegRequest(reqUrl, request);
                 if (isPushStreamUrl(reqUrl) && pushSniffRefererStale(request)) {
                     // 十一修：不直接丢弃——Referer 是新片说明状态滞后，清单请求常只发一次；
                     // 暂存待身份追上后认领（adoptPendingPushSniff），否则首次点推无流、只能刷新。
@@ -2705,6 +2706,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 // push v1：页完探一次多线表（MacCMS 播放页才够格亮起播放按钮）。
                 mPushPageUrl = url;
                 adoptPendingPushSniff();
+                if (mBrowserClickCallback != null) armManifestCapture("pageresolve-landed");
                 probePageInfo();
                 // push v3：选集表可能是 JS 后渲染的，页完那一刻还没进 DOM——0.5/1.5/3 秒各补跑一次，探到可用线路就停。
                 schedulePushProbeRetry();
@@ -3155,6 +3157,10 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 return;
             }
             // 2026-12-04 push H：页面 fetch/XHR 拿到的无后缀 HLS 清单——按嗅流记（同 shouldInterceptRequest 嗅探分支），不动点按记录。
+            if ("manifest".equals(kind)) {
+                onManifestCaptured(href, docUrl, attrs);
+                return;
+            }
             if ("hls".equals(kind)) {
                 onJsHlsSniff(href, docUrl, attrs);
                 return;
@@ -3375,7 +3381,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     private void offerPushHeaderSets(String stream) { offerPushHeaderSets(stream, false); }
 
     private void offerPushHeaderSets(String stream, boolean freshOnly) {
-        if (TextUtils.isEmpty(stream)) return;
+        if (TextUtils.isEmpty(stream) || stream.startsWith("data:") || stream.startsWith("musemf:")) return;
         // push v53：试头只认 #EXTM3U，mp4 直链（如 KVS 声明地址）试了也判不出、白取三次——mp4 且不含 m3u8 就不登记，播放器照原头原样播。
         { String sl = stream.toLowerCase(Locale.US); if (sl.contains(".mp4") && !sl.contains(".m3u8")) return; }
         try {
@@ -3435,7 +3441,83 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         try {
             String src = !TextUtils.isEmpty(stream) ? stream
                     : (!TextUtils.isEmpty(mPushKvsUrl) ? mPushKvsUrl : mPushPageUrl);
-            if (TextUtils.isEmpty(src)) return out;
+            if (TextUtils.isEmpty(src)) {
+                pushHdrRemove(out, "Authorization");
+                return out;
+            }
+            // 加密清单交付（data:/musemf:）：按 musemf 引用读 stash 锚（不读
+            // 当前候选镜像，防串集）；cookie 按清单全部接收方 host/scheme 判——
+            // 页锚与 primary/key/map 锚 cookie 均须对每接收方严格同站且不
+            // 降级才合并，接收方未知则不带；Authorization 仅全部接收方与页
+            // 严格同站且不降级才保留，否则剥（终审 G + v5 P1-2）。
+            if (stream != null && (stream.startsWith("data:") || stream.startsWith("musemf:"))) {
+                String[] mfEntry = stream.startsWith("musemf:")
+                        ? VideoActivity.manifestStashAnchors(stream) : null;
+                if (mfEntry == null && stream.startsWith("data:")
+                        && stream.equals(mMfCapDataUri)) {
+                    mfEntry = new String[]{stream, mMfCapFirstUrl, mMfCapKeyUrl,
+                            mMfCapMapUrl, mPushPageUrl, "",
+                            mMfCapHostsUnknown ? "*" : mMfCapHosts};
+                }
+                pushHdrRemove(out, "Cookie");
+                String mfAuth = pushHdrGet(headers, "Authorization");
+                pushHdrRemove(out, "Authorization");
+                if (mfEntry == null) return out;
+                String primary = "";
+                for (int ai = 1; ai <= 3 && ai < mfEntry.length; ai++) {
+                    if (mfEntry[ai] != null && mfEntry[ai].startsWith("http")) { primary = mfEntry[ai]; break; }
+                }
+                if (primary.isEmpty()) return out;
+                String hostsStr = mfEntry.length > 6 ? mfEntry[6] : "";
+                if (hostsStr == null || hostsStr.isEmpty() || "*".equals(hostsStr)) return out;
+                String[] recipients = hostsStr.split(",");
+                boolean anyHttp = false;
+                for (String rec : recipients) if (rec.startsWith("http://")) anyHttp = true;
+                String fresh = null;
+                // 页锚：对全部接收方严格同站 + 不降级才合并页 cookie 与旧
+                // cookie，并保留 Authorization。
+                String pageAnchor = mfEntry.length > 4 ? mfEntry[4] : "";
+                boolean pageSafe = false;
+                if (!TextUtils.isEmpty(pageAnchor)) {
+                    String pageHost = Uri.parse(pageAnchor).getHost();
+                    pageSafe = !(pageAnchor.regionMatches(true, 0, "https://", 0, 8) && anyHttp);
+                    if (pageSafe) {
+                        for (String rec : recipients) {
+                            String rh = Uri.parse(rec).getHost();
+                            if (!strictCookieSite(pageHost, rh)) { pageSafe = false; break; }
+                        }
+                    }
+                    if (pageSafe) {
+                        String pageCk = cookieAncestors(pageAnchor);
+                        if (!TextUtils.isEmpty(pageCk)) fresh = mergeCookieStrings(pageCk, fresh);
+                        String oldCk = headers == null ? null : pushHdrGet(headers, "Cookie");
+                        if (!TextUtils.isEmpty(oldCk)) fresh = mergeCookieStrings(oldCk, fresh);
+                    }
+                }
+                if (pageSafe && !TextUtils.isEmpty(mfAuth))
+                    out.put("Authorization", mfAuth);
+                // primary/key/map 锚：对每个接收方严格同站 + 不降级才合并。
+                for (int ai = 1; ai <= 3 && ai < mfEntry.length; ai++) {
+                    String anchor = mfEntry[ai];
+                    if (anchor == null || !anchor.startsWith("http")) continue;
+                    if (anchor.regionMatches(true, 0, "https://", 0, 8) && anyHttp) continue;
+                    String ah = Uri.parse(anchor).getHost();
+                    boolean anchorSafe = true;
+                    for (String rec : recipients) {
+                        if (!strictCookieSite(ah, Uri.parse(rec).getHost())) {
+                            anchorSafe = false;
+                            break;
+                        }
+                    }
+                    if (!anchorSafe) continue;
+                    String ack = cookieAncestors(anchor);
+                    if (!TextUtils.isEmpty(ack)) fresh = mergeCookieStrings(fresh, ack);
+                }
+                if (!TextUtils.isEmpty(fresh)) out.put("Cookie", fresh);
+                DebugLogStore.add(LogCategory.PLAY, "WebPlay", "mf cookie 名=" + cookieNames(fresh)
+                        + " 接收方=" + recipients.length + " anyHttp=" + anyHttp, false);
+                return out;
+            }
             String fresh = pushMergedCookie(src);
             String sh = null;
             String ph = null;
@@ -3445,6 +3527,9 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             boolean downgrade = mPushPageUrl != null && mPushPageUrl.regionMatches(true, 0, "https://", 0, 8)
                     && src.regionMatches(true, 0, "http://", 0, 7);
             boolean crossSite = downgrade || (sh != null && ph != null && !strictCookieSite(sh, ph));
+            // Authorization 仅目标与页严格同站且不降级才保留，否则剥。
+            if (downgrade || sh == null || ph == null || !strictCookieSite(sh, ph))
+                pushHdrRemove(out, "Authorization");
             if (crossSite) {
                 pushHdrRemove(out, "Cookie");
                 if (!TextUtils.isEmpty(fresh)) out.put("Cookie", fresh);
@@ -4141,6 +4226,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
      * 代次递增使已排队的旧延时轮询作废。返回此前是否在等待。 */
     private boolean resetPushPlayWait() {
         boolean was = mPushPlayWaiting;
+        if (was && "pushwait".equals(mMfCapReason)) disarmManifestCapture();
         mPushPlayWaiting = false;
         mPushPlayWaitCount = 0;
         mPushPlayWaitPage = "";
@@ -5954,6 +6040,11 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                     if (stream2.isEmpty()) stream2 = probeStreamTableCurUrl();
                     // youzidj v11 P1-2：trust=2 已知属别集 decl 不直接推（同手机）。
                     if (stream2.isEmpty() && hasPushDeclMaster() && mPushDeclTrust != 2) stream2 = mPushDeclMaster;
+                    if (stream2.isEmpty()) {
+                        int mfEpSt = pobj == null ? 0 : browserResolveProbeEpState(pobj, probeCurPnlId(), mPushPageUrl);
+                        if (manifestDeliverable("pushwait", mfEpSt, false)) stream2 = manifestDeliveryRef();
+                        else if (manifestReady() && manifestReasonOk("pushwait")) logResolveDiag("mf-pushwait-hold", mfEpSt);
+                    }
                     if (!stream2.isEmpty()) {
                         resetPushPlayWait();
                         startProbedPlay(stream2);
@@ -5968,19 +6059,22 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                         if (mPushPlayWaitCount == 1) Notify.show("正片流未就绪，等待中…");
                         if (true) { // 十二修审计：每轮触发，当前集/覆盖层点击由 JS 内 30 秒节流，跳过/seek 每轮可达
                         try { mBinding.web.evaluateJavascript(PUSH_TRIGGER_JS, null); } catch (Throwable ignored) {}
-                        if (mPushPlayWaitCount == 1) { String[] pp = musePnlParts(probeCurPnlId()); if (pp != null) { try { mBinding.web.evaluateJavascript(musePnlClickJs(pp[0], pp[1]), null); } catch (Throwable ignored) {} } }
+                        if (mPushPlayWaitCount == 1 || mPushPlayWaitCount % 4 == 1) seedPushPnl(mPushPlayWaitCount == 1);
                         try { mBinding.web.evaluateJavascript("window.__museResolveMute=0;" + FRAME_TRIGGER_JS, null); } catch (Throwable ignored) {}
                     }
                         if (mBinding != null && mBinding.web != null) {
                             final int waitGen = mPushPlayWaitGen;
-                            mBinding.web.postDelayed(() -> {
+                            if (mPushWaitDelayed != null) mBinding.web.removeCallbacks(mPushWaitDelayed);
+                            mPushWaitDelayed = () -> {
                                 if (waitGen == mPushPlayWaitGen && mPushPlayWaiting) continuePushPlay(false);
-                            }, 1500);
+                            };
+                            mBinding.web.postDelayed(mPushWaitDelayed, 1500);
                         }
                         return;
                     }
                     resetPushPlayWait();
-                    Notify.show("未检测到可提取的视频地址");
+                    if (browserOnlyFinal()) { logResolveDiag("pushwait-browser-only", -9); Notify.show("此线路为加密清单，只能在浏览器内播放，请换其他线路推送"); }
+                    else Notify.show("未检测到可提取的视频地址");
                 });
             });
         });
@@ -6527,6 +6621,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mBrowserClickStartAt = SystemClock.uptimeMillis();
         mBrowserClickStartUrl = mPushPageUrl;
         wakeBrowserClick();
+        armManifestCapture("pageresolve");
+        mResolveClickDiag = "";
         mBinding.web.post(() -> {
             if (seq != mBrowserClickSeq || mBrowserClickCallback == null) return;
             if (mBinding == null || mBinding.web == null) {
@@ -6647,6 +6743,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mBrowserClickStartAt = SystemClock.uptimeMillis();
         mBrowserClickStartUrl = mPushPageUrl;
         wakeBrowserClick();
+        armManifestCapture("resolve");
+        mResolveClickDiag = "";
         mBinding.web.post(() -> runBrowserEpisodeClickJs(episodeId, seq, false));
         return true;
     }
@@ -6679,7 +6777,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 + "if(!dupU)cands.push({el:unit,click:el,n:en,vis:vis(unit)||vis(el)});}"
                 + "var groups=[];for(var i2=0;i2<cands.length;i2++){var pp=cands[i2].el.parentElement;if(!pp)continue;var g=null;"
                 + "for(var j=0;j<groups.length;j++)if(groups[j].p===pp){g=groups[j];break;}if(!g){g={p:pp,items:[]};groups.push(g);}g.items.push(cands[i2]);}"
-                + "function doClick(c){try{c.click.click();return true;}catch(e){}try{c.el.click();return true;}catch(e){return false;}}"
+                + "function doClick(c){var pc=window.__museMfClickAt;try{window.__museMfClickAt=Date.now();}catch(e){}try{c.click.click();return true;}catch(e){}try{c.el.click();return true;}catch(e){try{window.__museMfClickAt=pc;}catch(e2){}return false;}}"
                 + "var best=null,bestVis=-1,bestTv=-1;for(var gi=0;gi<groups.length;gi++){var it=groups[gi].items;if(it.length<2)continue;var seen={},dup=false,has=false,vc=0,tv=0;"
                 + "for(var k=0;k<it.length;k++){if(seen[it[k].n]){dup=true;break;}seen[it[k].n]=1;if(it[k].n===target){has=true;if(it[k].vis)tv=1;}if(it[k].vis)vc++;}"
                 + "if(dup||!has)continue;if(seen[0]&&(it.length<3||!seen[1]||!seen[2]))continue;if(it.length===2&&!((it[0].n===1&&it[1].n===2)||(it[0].n===2&&it[1].n===1)))continue;if(!best||tv>bestTv||(tv===bestTv&&(it.length>best.items.length||(it.length===best.items.length&&vc>bestVis)))){best=groups[gi];bestVis=vc;bestTv=tv;}}"
@@ -6748,13 +6846,13 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 + "for(var i2=0;i2<els.length;i2++){var el=els[i2];var hit=false;try{hit=tok(el.getAttribute('href'))||tok(el.getAttribute('data-id'))||tok(el.getAttribute('data-nid'))||tok(el.getAttribute('data-episode-id'))||tok(el.getAttribute('data-ep-id'));}catch(e){}"
                 + "if(hit)cands.push({el:el,vis:vis(el),len:(el.textContent||'').trim().length});}"
                 + "cands.sort(function(a,b){return ((b.vis?1:0)-(a.vis?1:0))||(a.len-b.len);});"
-                + "for(var c=0;c<cands.length;c++){try{cands[c].el.click();return 'clicked';}catch(e){}}"
+                + "for(var c=0;c<cands.length;c++){var pc=window.__museMfClickAt;try{window.__museMfClickAt=Date.now();cands[c].el.click();return 'clicked';}catch(e){try{window.__museMfClickAt=pc;}catch(e2){}}}"
                 + "var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,null,false);var tn;var tc=[];"
                 + "while((tn=tw.nextNode())){var tv=(tn.nodeValue||'').trim();if(!tv||tv.length>30||(strip(tv)!==target&&epNum(tv)!==epNum(target)))continue;var e2=tn.parentElement,lv=0;"
                 + "while(e2&&lv<3){var tg=e2.tagName;if(tg==='A'||tg==='BUTTON'||tg==='DIV'||tg==='SPAN'||e2.getAttribute('role')==='button')break;e2=e2.parentElement;lv++;}"
                 + "if(e2)tc.push({el:e2,vis:vis(e2)});}"
                 + "tc.sort(function(a,b){return (b.vis?1:0)-(a.vis?1:0);});"
-                + "for(var t2=0;t2<tc.length;t2++){try{tc[t2].el.click();return 'clicked';}catch(e){}}"
+                + "for(var t2=0;t2<tc.length;t2++){var pc=window.__museMfClickAt;try{window.__museMfClickAt=Date.now();tc[t2].el.click();return 'clicked';}catch(e){try{window.__museMfClickAt=pc;}catch(e2){}}}"
                 + "return 'not-found';}catch(e){return 'error';}})()";
     }
 
@@ -6762,6 +6860,1476 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     /** gaze 类修：面板身份 id（musepnl{hex面板id或线名}x{hex集名}）——无 href 集钮
      * （站方把集数据放 WeakMap/DOM 无 data-id）按面板+集名定位，先点对应 tab 激活
      * （懒加载面板等站方填集），只在该面板内点集钮，避免多线同集名点错线。 */
+    // ===== 加密清单类通用捕获（2026-12-21，终审 P1-A~G 修订）：站方在浏览器内
+    // 解密出 HLS 清单文本、只喂 MSE 自定义 loader、网络层无 m3u8 时，嗅探恒空。
+    // 通用结构捕获：仅在 resolve 点集 / 点推等待 / 导航落地窗口内武装轻量 hook
+    // （TextDecoder/Blob/createObjectURL/btoa/fetch/XHR 响应/media src 的 data
+    // URI），只认以 #EXTM3U 开头的清单文本，不认站名/后缀/站方函数名；交付/超时/
+    // 取消主动 disarm 恢复原生引用，窗口过期/8 份满亦恢复。不 hook style getter、
+    // 不挂全文档 observer（吃瓜卡顿教训）。hook wrapper 动态读当前窗口 cap，
+    // 重武装不被旧闭包 cap 误杀。
+    // 身份门：debounce 按清单头+首分片行哈希分键（异头分别上报、点后条目优先
+    // 于点前条目）、条目绑窗口 id；异步捕获（fetch/XHR send/createObjectURL）
+    // 在发起时刻快照 {wid,clickAt}、TextDecoder 在 buf 建时快照 click，rep 带
+    // 快照用 wid 判窗、click 判点前/点后：有快照且快照时未点集编码 click=-1
+    // （响应/续接再晚也只记基线），同步形（Blob/btoa/data URI）无快照 click=0
+    // 以捕获时刻判；导航落地窗口武装种 clickAt=武装时刻，落地捕获可交付。
+    // 发起于旧窗/点前的响应不冒充新窗/点后捕获。TextDecoder 续接 buf 按
+    // decoder 实例 WeakMap 分键并绑 cap id，多 decoder 交错/跨窗不串拼。
+    // 重武装复查各 hook 引用，站方替换/恢复过的只重装失效项。
+    // 点击戳只认面板点集 doBtn（无任意 click 监听），读回状态 ts 须 >= 武装时刻；
+    // 点集前捕获只记基线指纹（全分片 scheme://host[:port]+路径+key/map 哈希），
+    // 点前 cur 即目标
+    // （pushwait seeding 点当前集）不扣基线。多候选裁决：removeIf 只认 trial3
+    // 硬失败，adForm 仅自身 trial!=2 时让位于非广告，ENDLIST supersede 仅同
+    // lineage（分片序列前缀超集）/旧广告/硬失败，评分不单独换集；两份分不清
+    // 时 ambiguous 扣交付、宁等降级。
+    // 试取硬证据：AES 声明 key 验通（恰 16 字节、ct 不作证据）且分片总长
+    // 16 倍数认过；密文字节/ct/形状不合默认不结论（trial4），硬失败（trial3）
+    // 须 2xx HTML/JSON 错误体正证据；master 逐变体试。
+    // 交付须过集校验（epSt 3/1 强弱、2 须点后新捕获、0 须目标页含区分集段的
+    // 落地身份或点集+同 host 分片正证据、-1 拒）+ 广告期短清单门 + 试取。
+    // browserOnly 只认硬证据；403/404/超时/analyze 拒/形状不合为不结论，不抑制
+    // fallback/reload。交付走 stash 引用（musemf:，存首分片+key+map 锚+
+    // pageUrl+清单全部接收方 host/scheme），data URI 本体不进 Intent/集表；
+    // cookie 按全部接收方判：页锚与 primary/key/map 锚 cookie 均须对每
+    // 接收方严格同站且不降级才合并；Authorization 仅目标（清单为全部
+    // 接收方）与页严格同站且不降级才保留，否则剥。
+    private static final class MfCand {
+        String dataUri = "", firstUrl = "", form = "", segHost = "", keyUrl = "", mapUrl = "";
+        String fp = "", lineage = "", hosts = "", keyList = "", mapList = "", uriList = "";
+        boolean baselineExempt = false, hostsUnknown = false;
+        long at = 0, capTs = 0, clickTs = 0;
+        int trial = 0; // 0未试 1试取中 2可播 3硬不可播 4不结论失败
+        int score = 0, textLen = 0;
+        double duration = 0;
+        boolean master = false, live = false, endList = false, adForm = false, hasMap = false;
+    }
+
+    private volatile String mMfCapWindowId = "";
+    private volatile String mMfCapReason = "";
+    private volatile long mMfCapUntil = 0;
+    private volatile long mMfArmAt = 0;
+    private volatile String mMfCapDataUri = "";
+    private volatile String mMfCapFirstUrl = "";
+    private volatile String mMfCapForm = "";
+    private volatile String mMfCapSegHost = "";
+    private volatile long mMfCapAt = 0;
+    private volatile int mMfCapTrial = 0;
+    private volatile boolean mMfCapIsMaster = false;
+    private volatile String mMfCapKeyUrl = "";
+    private volatile String mMfCapMapUrl = "";
+    private volatile String mMfCapFp = "";
+    private volatile String mMfCapHosts = "";
+    private volatile boolean mMfCapHostsUnknown = false;
+    private volatile boolean mMfCurTargetAtArm = false;
+    private volatile int mMfCapScore = 0;
+    private volatile int mMfCapTextLen = 0;
+    private volatile double mMfCapDuration = 0;
+    private volatile boolean mMfCapLive = false;
+    private volatile long mMfClickAt = 0;
+    private volatile int mMfCapTrialGen = 0;
+    private volatile boolean mMfAmbiguous = false;
+    private final java.util.List<MfCand> mMfCands = new java.util.ArrayList<>();
+    private volatile MfCand mMfCur = null;
+    private final java.util.Set<String> mMfBaselineFps =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private volatile String mResolveClickDiag = "";
+    private volatile int mResolveSegReqs = 0;
+    private volatile int mResolveSegBase = 0;
+    private volatile String mResolveSegHost = "";
+    private volatile String mResolveDiagLastKey = "";
+    private volatile String mPushPnlSeedState = "";
+    private volatile String mPushPnlSeedTarget = "";
+    private volatile long mMfReadyContinueAt = 0;
+    private volatile Runnable mPushWaitDelayed = null;
+    private static volatile long sBrowserOnlyAt = 0;
+    private static volatile String sBrowserOnlyPage = "";
+    private static volatile String sBrowserOnlyEpId = "";
+    private static volatile int sBrowserOnlySeq = 0;
+
+    /** 加密清单类失败标记：VideoActivity 消费后给明确提示。绑集页全址/集 id +
+     * 序号（新一轮 resolve 武装即作废旧标记）+ 20 秒过期，别的集普通失败不误消费。 */
+    public static boolean consumeBrowserOnly(String pageUrl, String epId) {
+        long at = sBrowserOnlyAt;
+        if (at == 0 || System.currentTimeMillis() - at > 20000) return false;
+        String markedPage = sBrowserOnlyPage;
+        String markedEp = sBrowserOnlyEpId;
+        boolean epOk = !TextUtils.isEmpty(markedEp) && markedEp.equals(epId);
+        boolean pageOk = !TextUtils.isEmpty(markedPage) && !TextUtils.isEmpty(pageUrl)
+                && normFullPage(markedPage).equals(normFullPage(pageUrl));
+        boolean bound = !TextUtils.isEmpty(markedEp) && !TextUtils.isEmpty(markedPage)
+                ? (epOk && pageOk) : (epOk || pageOk);
+        if (!bound) return false;
+        sBrowserOnlyAt = 0;
+        sBrowserOnlyPage = "";
+        sBrowserOnlyEpId = "";
+        return true;
+    }
+
+    private static String normFullPage(String url) {
+        if (url == null) return "";
+        int h = url.indexOf('#');
+        String s = h >= 0 ? url.substring(0, h) : url;
+        return s.replaceAll("/+$", "");
+    }
+
+    private void markBrowserOnly(String where, String targetPage, String epId) {
+        sBrowserOnlySeq++;
+        sBrowserOnlyAt = System.currentTimeMillis();
+        sBrowserOnlyPage = targetPage == null ? "" : targetPage;
+        sBrowserOnlyEpId = epId == null ? "" : epId;
+        logResolveDiag(where + "-browser-only", -9);
+    }
+
+    /** 一行脱敏诊断：click/epSt/嗅流 host/清单形态+试取+评分+指纹/候选数/歧义/
+     * 分片数/cap 与 click 时间戳，不记完整 URL/token/cookie。 */
+    private void logResolveDiag(String where, int epSt) {
+        try {
+            String sniffHost = mPushLastSniff == null || mPushLastSniff.isEmpty() ? "-" : clickHostOf(mPushLastSniff);
+            int candN;
+            synchronized (mMfCands) { candN = mMfCands.size(); }
+            String key = where + "|" + mResolveClickDiag + "|" + epSt + "|" + sniffHost + "|"
+                    + mMfCapForm + "|" + mMfCapTrial + "|" + mResolveSegReqs + "|" + mMfCapScore
+                    + "|" + mMfCapFp + "|" + candN + "|" + mMfAmbiguous + "|" + mMfCapAt + "|" + mMfClickAt;
+            if (key.equals(mResolveDiagLastKey)) return;
+            mResolveDiagLastKey = key;
+            DebugLogStore.add(LogCategory.PLAY, "WebPlay",
+                    "push resolve-diag where=" + where + " click=" + (mResolveClickDiag.isEmpty() ? "-" : mResolveClickDiag)
+                            + " epSt=" + epSt + " sniffHost=" + sniffHost
+                            + " mf=" + (mMfCapForm.isEmpty() ? "-" : mMfCapForm) + "/" + mMfCapTrial
+                            + " segHost=" + (mMfCapSegHost.isEmpty() ? mResolveSegHost : mMfCapSegHost)
+                            + " segReqs=" + mResolveSegReqs + " segBase=" + mResolveSegBase
+                            + " mfScore=" + mMfCapScore + " fp=" + (mMfCapFp.isEmpty() ? "-" : mMfCapFp)
+                            + " cands=" + candN + " amb=" + (mMfAmbiguous ? 1 : 0)
+                            + " capAt=" + mMfCapAt + " clickAt=" + mMfClickAt, false);
+        } catch (Throwable ignored) {}
+    }
+
+    private static String museManifestCaptureJs(String windowId, long seedClickAt) {
+        String id = windowId.replace("\\", "\\\\").replace("'", "\\'");
+        return "(function(){try{var W=window;var ID='" + id
+            + "';var SEED=" + seedClickAt + ";\n"
+            + "var old=W.__museMfCap;\n"
+            + "if(old){old.dead=1;try{for(var k in old.timers)if(old.timers[k])clearTimeout(old.timers[k]);}catch(e){}\n"
+            + "try{if(old.restoreTimer)clearTimeout(old.restoreTimer);}catch(e){}old.best={};old.timers={};old.tdMap=null;}\n"
+            + "W.__museMfClickAt=SEED;\n"
+            + "var cap={id:ID,until:Date.now()+50000,n:0,seen:{},best:{},timers:{},\n"
+            + "tdMap:(typeof WeakMap==='function'?new WeakMap():null),restoreTimer:0,dead:0};\n"
+            + "W.__museMfCap=cap;\n"
+            + "function cur(){return W.__museMfCap;}\n"
+            + "function act(){var c=cur();return !!c&&!c.dead&&Date.now()<c.until&&c.n<8;}\n"
+            + "function snapClick(){return W.__museMfClickAt||-1;}\n"
+            + "function snap(){try{if(!act())return null;var c=cur();\n"
+            + "return {wid:c.id,click:snapClick()};}catch(e){return null;}}\n"
+            + "function isMf(t){if(typeof t!=='string'||t.length<8||t.length>600000)return false;var i=0;\n"
+            + "while(i<16&&i<t.length&&t.charCodeAt(i)<=32)i++;return t.slice(i,i+7)==='#EXTM3U';}\n"
+            + "function h32(s){var h=5381;for(var i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))|0;return (h>>>0).toString(16);}\n"
+            + "function mfKey(t){var ls=t.split(/\\r?\\n/),head=[];\n"
+            + "for(var i=0;i<ls.length&&head.length<8;i++){var s=ls[i].trim();if(!s)continue;head.push(s);\n"
+            + "if(s.charAt(0)!=='#')break;}return h32(head.join('\\n'));}\n"
+            + "function lineOk(s,partial){if(!s)return true;\n"
+            + "if(s.charAt(0)==='#')return /^#EXT[A-Z0-9-]*(:.*)?$/.test(s)||(partial&&/^#E(X(T[A-Z0-9-]*)?)?$/.test(s));\n"
+            + "return !/[\\s<>{}\\[\\]\"']/.test(s);}\n"
+            + "function isMfChunk(t,buf){if(typeof t!=='string'||!t||t.length>600000)return false;\n"
+            + "var unclosed=!!buf&&buf.charAt(buf.length-1)!=='\\n';\n"
+            + "var c0=t.charAt(0);\n"
+            + "if(!unclosed&&(c0==='<'||c0==='{'||c0==='['))return false;\n"
+            + "if(!unclosed&&t.slice(0,4)!=='#EXT'&&t.indexOf('\\n#EXT')<0)return false;\n"
+            + "var ls=t.split('\\n'),hasTag=false;\n"
+            + "for(var i=0;i<ls.length;i++){var s=ls[i].replace(/\\r$/,'').trim();\n"
+            + "var partial=(i===ls.length-1&&t.charAt(t.length-1)!=='\\n');\n"
+            + "if(i===0&&unclosed){var bl=buf.slice(buf.lastIndexOf('\\n')+1);var comb=(bl+s).trim();\n"
+            + "if(!lineOk(comb,partial&&ls.length===1))return false;\n"
+            + "if(comb.slice(0,4)==='#EXT')hasTag=true;continue;}\n"
+            + "if(!s)continue;\n"
+            + "if(!lineOk(s,partial))return false;\n"
+            + "if(s.slice(0,4)==='#EXT')hasTag=true;}\n"
+            + "return hasTag||unclosed;}\n"
+            + "function restore(){try{var o=W.__museMfOrig;if(!o)return;\n"
+            + "if(W.Blob===o.wrapBlob)W.Blob=o.Blob;\n"
+            + "if(W.fetch===o.wrapFetch)W.fetch=o.fetch;\n"
+            + "if(W.btoa===o.wrapBtoa)W.btoa=o.btoa;\n"
+            + "if(W.URL&&W.URL.createObjectURL===o.wrapCreate)W.URL.createObjectURL=o.createObjectURL;\n"
+            + "if(o.TD&&o.TD.prototype.decode===o.wrapDecode)o.TD.prototype.decode=o.decode;\n"
+            + "if(o.XP&&o.XP.send===o.wrapSend)o.XP.send=o.send;\n"
+            + "if(o.MP&&o.srcDesc){var curD=Object.getOwnPropertyDescriptor(o.MP,'src');\n"
+            + "if(curD&&curD.set===o.wrapSrcSet)Object.defineProperty(o.MP,'src',o.srcDesc);}\n"
+            + "W.__museMfHook=0;W.__museMfOrig=null;}catch(e){}}\n"
+            + "function disarmCap(c){try{if(!c)return;c.dead=1;\n"
+            + "for(var k in c.timers)if(c.timers[k])clearTimeout(c.timers[k]);\n"
+            + "c.timers={};c.best={};c.tdMap=null;\n"
+            + "if(c.restoreTimer){clearTimeout(c.restoreTimer);c.restoreTimer=0;}\n"
+            + "if(cur()===c)restore();}catch(e){}}\n"
+            + "cap.disarm=function(){disarmCap(cap);};\n"
+            + "cap.restoreTimer=setTimeout(function(){if(cur()===cap&&Date.now()>=cap.until)disarmCap(cap);},50100);\n"
+            + "function send(e,form){try{var c=cur();if(!c||c.dead||e.wid!==c.id||c.n>=8)return;var t=e.t;\n"
+            + "var dk=mfKey(t)+'|'+t.length+'|'+h32(t)+'|'+(e.click>0?e.click:0);\n"
+            + "if(c.seen[dk])return;c.seen[dk]=1;c.n++;var b=W.museClickGuard;\n"
+            + "if(b&&b.mark)b.mark(t,location.href,form+'|'+c.id+'|'+e.ts+'|'+e.click+'|'+(e.base||location.href),'manifest');\n"
+            + "if(c.n>=8)disarmCap(c);}catch(e){}}\n"
+            + "function rep(t,form,base,imm,sn){try{if(sn===null||!act()||!isMf(t))return;var c=cur();\n"
+            + "if(sn&&sn.wid!==c.id)return;\n"
+            + "var ent={t:t,ts:Date.now(),click:sn?sn.click:(W.__museMfClickAt||0),\n"
+            + "base:base||location.href,wid:c.id};\n"
+            + "var dk=form+'|'+mfKey(t);var oldE=c.best[dk];\n"
+            + "if(imm){if(oldE&&oldE.click>ent.click){send(ent,form);return;}\n"
+            + "if(c.timers[dk])clearTimeout(c.timers[dk]);c.timers[dk]=0;c.best[dk]=null;send(ent,form);return;}\n"
+            + "if(!oldE||ent.click>oldE.click||(ent.click===oldE.click&&t.length>=oldE.t.length))c.best[dk]=ent;\n"
+            + "if(c.timers[dk])clearTimeout(c.timers[dk]);\n"
+            + "c.timers[dk]=setTimeout(function(){c.timers[dk]=0;var b=c.best[dk];c.best[dk]=null;\n"
+            + "if(b&&cur()===c&&!c.dead&&b.wid===c.id)send(b,form);},450);}catch(e){}}\n"
+            + "function repData(v){try{if(typeof v!=='string'||v.length>820000||v.slice(0,5)!=='data:')return;\n"
+            + "var c=v.indexOf(',');if(c<0)return;var meta=v.slice(5,c),body=v.slice(c+1);\n"
+            + "if(!/mpegurl/i.test(meta)&&body.slice(0,10)!=='I0VYVE0zVU'&&body.slice(0,9)!=='%23EXTM3U')return;\n"
+            + "var t='';if(/;base64/i.test(meta))t=decodeURIComponent(escape(atob(body)));else t=decodeURIComponent(body);\n"
+            + "rep(t,'datauri',location.href,t.indexOf('#EXT-X-ENDLIST')>=0);}catch(e){}}\n"
+            + "function hookTD(o){try{var TD=W.TextDecoder;o.TD=TD;\n"
+            + "if(TD&&TD.prototype&&TD.prototype.decode){var od=TD.prototype.decode;o.decode=od;\n"
+            + "var wrapDecode=function(){var r=od.apply(this,arguments);\n"
+            + "try{if(act()&&typeof r==='string'&&r.length>0&&r.length<=600000){var c=cur();var now=Date.now();\n"
+            + "var key=(this&&(typeof this==='object'||typeof this==='function'))?this:null;\n"
+            + "var st=key&&c.tdMap?c.tdMap.get(key):null;\n"
+            + "if(!st||st.wid!==c.id){st={wid:c.id,buf:'',chunks:0,at:0,click:-1};\n"
+            + "if(key&&c.tdMap)c.tdMap.set(key,st);}\n"
+            + "if(st.buf&&now-st.at>15000){st.buf='';st.chunks=0;st.click=-1;}\n"
+            + "if(isMf(r)){if(r.indexOf('#EXT-X-ENDLIST')>=0){st.buf='';st.chunks=0;st.click=-1;\n"
+            + "rep(r,'textdecoder',location.href,true,{wid:c.id,click:snapClick()});}\n"
+            + "else{st.buf=r;st.chunks=1;st.at=now;st.click=snapClick();\n"
+            + "rep(r,'textdecoder',location.href,false,{wid:c.id,click:st.click});}}\n"
+            + "else if(st.buf&&isMfChunk(r,st.buf)){\n"
+            + "if(st.chunks>=256||st.buf.length+r.length>600000){st.buf='';st.chunks=0;st.click=-1;}\n"
+            + "else{st.buf+=r;st.chunks++;st.at=now;\n"
+            + "if(st.buf.indexOf('#EXT-X-ENDLIST')>=0){var full=st.buf;var sn={wid:c.id,click:st.click};\n"
+            + "st.buf='';st.chunks=0;st.click=-1;rep(full,'textdecoder',location.href,true,sn);}\n"
+            + "else rep(st.buf,'textdecoder',location.href,false,{wid:c.id,click:st.click});}}\n"
+            + "else if(!st.buf&&r.length<8&&'#EXTM3U'.indexOf(r.replace(/^\\s+/,''))===0){st.buf=r;st.chunks=1;st.at=now;st.click=snapClick();}\n"
+            + "}}catch(e){}return r;};\n"
+            + "o.wrapDecode=wrapDecode;TD.prototype.decode=wrapDecode;}}catch(e){}}\n"
+            + "function hookBlob(o){try{var OB=W.Blob;o.Blob=OB;\n"
+            + "if(typeof OB==='function'){var NB=function(parts,opts){\n"
+            + "try{if(act()&&parts&&parts.length&&parts.length<=64){var joined='',allOk=true,total=0;\n"
+            + "for(var i=0;i<parts.length;i++){var p=parts[i];\n"
+            + "if(typeof p==='string'){total+=p.length;if(total>600000){allOk=false;break;}joined+=p;}\n"
+            + "else if(p&&(p instanceof ArrayBuffer||(typeof ArrayBuffer!=='undefined'&&ArrayBuffer.isView&&ArrayBuffer.isView(p)))){\n"
+            + "var bytes=p instanceof ArrayBuffer?new Uint8Array(p):new Uint8Array(p.buffer,p.byteOffset,p.byteLength);\n"
+            + "total+=bytes.length;if(total>600000){allOk=false;break;}\n"
+            + "var dec=new TextDecoder();joined+=o.decode?o.decode.call(dec,bytes):dec.decode(bytes);}\n"
+            + "else{allOk=false;break;}}\n"
+            + "if(allOk)rep(joined,'blob',location.href,joined.indexOf('#EXT-X-ENDLIST')>=0);}}catch(e){}return new OB(parts,opts);};\n"
+            + "NB.prototype=OB.prototype;try{Object.setPrototypeOf(NB,OB);}catch(e){}o.wrapBlob=NB;W.Blob=NB;}}catch(e){}}\n"
+            + "function hookCreate(o){try{if(W.URL&&W.URL.createObjectURL){var oc=W.URL.createObjectURL;o.createObjectURL=oc;\n"
+            + "var wrapCreate=function(obj){var sn=snap();var u=oc.apply(W.URL,arguments);\n"
+            + "try{if(sn&&obj&&typeof obj.text==='function'&&obj.size>7&&obj.size<=600000\n"
+            + "&&(!obj.type||/mpegurl|text/i.test(obj.type)))obj.text().then(function(t){\n"
+            + "rep(t,'bloburl',location.href,t.indexOf('#EXT-X-ENDLIST')>=0,sn);},function(){});}catch(e){}return u;};\n"
+            + "o.wrapCreate=wrapCreate;W.URL.createObjectURL=wrapCreate;}}catch(e){}}\n"
+            + "function hookBtoa(o){try{var ob=W.btoa;o.btoa=ob;\n"
+            + "if(typeof ob==='function'){var wrapBtoa=function(s){try{if(act()&&isMf(s))rep(s,'btoa',location.href,s.indexOf('#EXT-X-ENDLIST')>=0);}catch(e){}\n"
+            + "return ob.apply(W,arguments);};o.wrapBtoa=wrapBtoa;W.btoa=wrapBtoa;}}catch(e){}}\n"
+            + "function hookFetch(o){try{var of=W.fetch;o.fetch=of;\n"
+            + "if(typeof of==='function'){var wrapFetch=function(){var sn=snap();var p=of.apply(W,arguments);\n"
+            + "try{if(sn)p.then(function(r){try{var c0=cur();\n"
+            + "if(!c0||c0.dead||c0.id!==sn.wid||!r||!r.clone)return;var ct='';\n"
+            + "try{ct=(r.headers&&r.headers.get('content-type'))||'';}catch(e){}\n"
+            + "if(ct&&!/mpegurl|text\\/plain|octet-stream/i.test(ct))return;var cl=-1;\n"
+            + "try{var clh=r.headers.get('content-length');if(clh!=null&&clh!=='')cl=parseInt(clh,10);}catch(e){}\n"
+            + "if(cl>600000)return;var base=r.url||location.href;\n"
+            + "var body=null;try{body=r.clone().body;}catch(e){}\n"
+            + "if(!body||!body.getReader){\n"
+            + "if(cl>=0&&cl<=600000&&(!/octet-stream/i.test(ct)||cl<=131072))\n"
+            + "r.clone().text().then(function(t){rep(t,'fetch',base,t.indexOf('#EXT-X-ENDLIST')>=0,sn);},function(){});\n"
+            + "return;}\n"
+            + "var reader=body.getReader();var dec=null;try{dec=new TextDecoder();}catch(e){}\n"
+            + "var text='',total=0,dead=false;\n"
+            + "function step(){reader.read().then(function(res){try{\n"
+            + "if(dead)return;\n"
+            + "if(res.done){if(dec)text+=(o.decode?o.decode.call(dec):dec.decode());\n"
+            + "rep(text,'fetch',base,text.indexOf('#EXT-X-ENDLIST')>=0,sn);return;}\n"
+            + "total+=res.value?res.value.length:0;\n"
+            + "if(total>600000){dead=true;try{reader.cancel();}catch(e){}return;}\n"
+            + "text+=dec?(o.decode?o.decode.call(dec,res.value,{stream:true}):dec.decode(res.value,{stream:true})):'';\n"
+            + "var head=text.replace(/^\\s+/,'');\n"
+            + "if(head.length>0&&head.charAt(0)!=='#'){dead=true;try{reader.cancel();}catch(e){}return;}\n"
+            + "if(head.length>=7&&head.slice(0,7)!=='#EXTM3U'){dead=true;try{reader.cancel();}catch(e){}return;}\n"
+            + "var c1=cur();if(!c1||c1.dead||c1.id!==sn.wid){dead=true;try{reader.cancel();}catch(e){}return;}\n"
+            + "step();}catch(e){}},function(){});}\n"
+            + "step();}catch(e){}},function(){});}catch(e){}return p;};\n"
+            + "o.wrapFetch=wrapFetch;W.fetch=wrapFetch;}}catch(e){}}\n"
+            + "function hookXHR(o){try{var XP=W.XMLHttpRequest&&W.XMLHttpRequest.prototype;o.XP=XP;\n"
+            + "if(XP&&XP.send){var xs=XP.send;o.send=xs;\n"
+            + "var wrapSend=function(){var prevSnap=this.__museMfSnap;\n"
+            + "try{this.__museMfSnap=snap();\n"
+            + "if(!this.__museMfL){this.__museMfL=1;var x=this;\n"
+            + "x.addEventListener('load',function(){try{var sn=x.__museMfSnap;\n"
+            + "if(!sn||!(x.responseType===''||x.responseType==='text'))return;\n"
+            + "var ct='';try{ct=x.getResponseHeader('content-type')||'';}catch(e){}\n"
+            + "if(ct&&!/mpegurl|text\\/plain|octet-stream/i.test(ct))return;\n"
+            + "var cl=-1;try{var clh=x.getResponseHeader('content-length');if(clh)cl=parseInt(clh,10);}catch(e){}\n"
+            + "if(cl>600000)return;var t=x.responseText||'';\n"
+            + "rep(t,'xhr',x.responseURL||location.href,t.indexOf('#EXT-X-ENDLIST')>=0,sn);}catch(e){}});}}catch(e){}\n"
+            + "try{return xs.apply(this,arguments);}catch(e){this.__museMfSnap=prevSnap;throw e;}};\n"
+            + "o.wrapSend=wrapSend;XP.send=wrapSend;}}catch(e){}}\n"
+            + "function hookSrc(o){try{var MP=W.HTMLMediaElement&&W.HTMLMediaElement.prototype;o.MP=MP;\n"
+            + "var pd=MP&&Object.getOwnPropertyDescriptor(MP,'src');o.srcDesc=pd;\n"
+            + "if(pd&&pd.set&&pd.configurable){var wrapSrcSet=function(v){try{if(act())repData(v);}catch(e){}return pd.set.call(this,v);};\n"
+            + "o.wrapSrcSet=wrapSrcSet;\n"
+            + "Object.defineProperty(MP,'src',{configurable:true,enumerable:pd.enumerable,get:pd.get,set:wrapSrcSet});}}catch(e){}}\n"
+            + "function staleTD(o){try{return !o.wrapDecode||!W.TextDecoder\n"
+            + "||!W.TextDecoder.prototype||W.TextDecoder.prototype.decode!==o.wrapDecode;}catch(e){return true;}}\n"
+            + "function staleSrc(o){try{if(!o.wrapSrcSet)return true;\n"
+            + "var MP=W.HTMLMediaElement&&W.HTMLMediaElement.prototype;\n"
+            + "if(!MP)return true;\n"
+            + "var d=Object.getOwnPropertyDescriptor(MP,'src');\n"
+            + "return !d||d.set!==o.wrapSrcSet;}catch(e){return true;}}\n"
+            + "if(W.__museMfHook&&W.__museMfOrig){var o0=W.__museMfOrig;\n"
+            + "if(staleTD(o0))hookTD(o0);\n"
+            + "if(W.Blob!==o0.wrapBlob)hookBlob(o0);\n"
+            + "if(!W.URL||W.URL.createObjectURL!==o0.wrapCreate)hookCreate(o0);\n"
+            + "if(W.btoa!==o0.wrapBtoa)hookBtoa(o0);\n"
+            + "if(W.fetch!==o0.wrapFetch)hookFetch(o0);\n"
+            + "try{var XP0=W.XMLHttpRequest&&W.XMLHttpRequest.prototype;\n"
+            + "if(!XP0||XP0.send!==o0.wrapSend)hookXHR(o0);}catch(e){}\n"
+            + "if(staleSrc(o0))hookSrc(o0);\n"
+            + "return 'armed';}\n"
+            + "W.__museMfHook=1;var orig={};W.__museMfOrig=orig;\n"
+            + "hookTD(orig);hookBlob(orig);hookCreate(orig);hookBtoa(orig);\n"
+            + "hookFetch(orig);hookXHR(orig);hookSrc(orig);\n"
+            + "return 'armed';}catch(e){return 'err';}})()";
+    }
+    /** 武装清单捕获窗口；新窗口作废旧捕获/候选/基线/旧 browserOnly 标记。
+     * 导航落地（pageresolve-landed）无条件重武装清旧，落地时刻即身份确认时刻：
+     * Java mMfClickAt 与页内 __museMfClickAt（SEED）同种武装时刻，落地窗口内
+     * 发起的 fetch/TD 快照 click=武装时刻而非 -1，落地捕获可交付。 */
+    private void armManifestCapture(String reason) {
+        String id = reason + "-" + System.currentTimeMillis() + "-" + (int) (Math.random() * 100000);
+        mMfCapWindowId = id;
+        mMfCapReason = reason;
+        mMfArmAt = System.currentTimeMillis();
+        mMfCapUntil = mMfArmAt + 50000;
+        synchronized (mMfCands) { mMfCands.clear(); }
+        mMfCur = null;
+        mMfAmbiguous = false;
+        syncMfMirror();
+        mMfCapTrialGen++;
+        mMfBaselineFps.clear();
+        mMfCurTargetAtArm = false;
+        mResolveClickDiag = "";
+        mMfClickAt = "pageresolve-landed".equals(reason) ? mMfArmAt : 0;
+        mResolveSegReqs = 0;
+        mResolveSegBase = 0;
+        mResolveSegHost = "";
+        sBrowserOnlyAt = 0;
+        sBrowserOnlyPage = "";
+        sBrowserOnlyEpId = "";
+        try {
+            if (mBinding != null && mBinding.web != null)
+                mBinding.web.evaluateJavascript(museManifestCaptureJs(id,
+                        "pageresolve-landed".equals(reason) ? mMfArmAt : 0), null);
+        } catch (Throwable ignored) {}
+    }
+
+    /** 主动 disarm（交付/超时/取消）：恢复原生 hook 引用、清 debounce/tdBuf，
+     * 窗口截止清零使迟到捕获不入列；候选/镜像保留供诊断与 browserOnly 判定。 */
+    private void disarmManifestCapture() {
+        String wid = mMfCapWindowId;
+        mMfCapUntil = 0;
+        try {
+            if (mBinding != null && mBinding.web != null && wid != null && !wid.isEmpty()) {
+                String id = wid.replace("\\", "\\\\").replace("'", "\\'");
+                mBinding.web.evaluateJavascript(
+                        "(function(){try{var c=window.__museMfCap;"
+                                + "if(c&&c.id==='" + id + "'&&c.disarm)c.disarm();}catch(e){}})()", null);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void syncMfMirror() {
+        MfCand c = mMfCur;
+        if (c == null) {
+            mMfCapDataUri = ""; mMfCapFirstUrl = ""; mMfCapForm = ""; mMfCapSegHost = "";
+            mMfCapAt = 0; mMfCapTrial = 0; mMfCapIsMaster = false; mMfCapKeyUrl = "";
+            mMfCapMapUrl = ""; mMfCapFp = ""; mMfCapScore = 0; mMfCapTextLen = 0;
+            mMfCapDuration = 0; mMfCapLive = false; mMfCapHosts = "";
+            mMfCapHostsUnknown = false;
+            return;
+        }
+        mMfCapDataUri = c.dataUri; mMfCapFirstUrl = c.firstUrl; mMfCapForm = c.form;
+        mMfCapSegHost = c.segHost; mMfCapAt = c.at; mMfCapTrial = c.trial;
+        mMfCapIsMaster = c.master; mMfCapKeyUrl = c.keyUrl; mMfCapMapUrl = c.mapUrl;
+        mMfCapFp = c.fp; mMfCapScore = c.score; mMfCapTextLen = c.textLen;
+        mMfCapDuration = c.duration; mMfCapLive = c.live; mMfCapHosts = c.hosts;
+        mMfCapHostsUnknown = c.hostsUnknown;
+    }
+
+    /** 有效点集确认（点集 JS 回 clicked / seeding clicked / 轮询读回 clicked 时调用）。 */
+    private void noteManifestClick() {
+        if (mMfClickAt == 0) mMfClickAt = System.currentTimeMillis();
+    }
+
+    private void noteManifestClick(long ts) {
+        long now = System.currentTimeMillis();
+        if (ts <= 0 || ts < mMfArmAt || ts > now + 1000) return;
+        if (mMfClickAt == 0 || ts < mMfClickAt) mMfClickAt = ts;
+    }
+
+    /** 轮询读回页内点集状态（lazy 定时器点集后 Java 侧不再死等/重复点）：
+     * 更新 diag，clicked 时按页内时间戳记点集时刻。旧窗口状态（ts 早于武装）不认。 */
+    private void readPnlClickState(boolean seed) {
+        try {
+            if (mBinding == null || mBinding.web == null) return;
+            final String wid = mMfCapWindowId;
+            mBinding.web.evaluateJavascript(
+                    "(window.__musePnlClickState||'')+'|mfclick='+(window.__museMfClickAt||0)", v -> {
+                if (!wid.equals(mMfCapWindowId) || v == null) return;
+                String r = v.replace("\"", "").trim();
+                if (r.isEmpty() || r.startsWith("|mfclick=")) return;
+                long ts = 0;
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\|ts=(\\d+)").matcher(r);
+                if (m.find()) ts = parseLongSafe(m.group(1));
+                if (ts < mMfArmAt) return; // 旧状态（ts 早于武装/无 ts）不认（终审 D）
+                String state = r.replaceAll("\\|mfclick=\\d+$", "");
+                mResolveClickDiag = state;
+                if (seed || "pushwait".equals(mMfCapReason)) mPushPnlSeedState = state;
+                if (state.startsWith("clicked")) {
+                    long mfClick = 0;
+                    java.util.regex.Matcher mm = java.util.regex.Pattern.compile("mfclick=(\\d+)").matcher(r);
+                    if (mm.find()) mfClick = parseLongSafe(mm.group(1));
+                    noteManifestClick(ts > 0 ? ts : mfClick);
+                    if (mMfClickAt == 0) noteManifestClick();
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    /** 点推等待 seeding：同目标 pending 不重 seeding/不重武装；重 seeding 前先读
+     * clickState，lazy 已 clicked 只更新状态不重复点。 */
+    private void seedPushPnl(boolean first) {
+        try {
+            String target = probeCurPnlId();
+            if (target == null || target.isEmpty()) return;
+            String[] pp = musePnlParts(target);
+            if (pp == null) return;
+            if (first) {
+                armManifestCapture("pushwait");
+                // seeding 点的是当前集：点前 cur 即目标，基线不扣（终审 B）。
+                mMfCurTargetAtArm = true;
+                mPushPnlSeedState = "";
+                mPushPnlSeedTarget = target;
+                clickSeedPnl(pp, target);
+                return;
+            }
+            if (mPushPnlSeedState.startsWith("clicked")) return;
+            if (mBinding == null || mBinding.web == null) return;
+            final String wid = mMfCapWindowId;
+            mBinding.web.evaluateJavascript(
+                    "(window.__musePnlClickState||'')+'|mfclick='+(window.__museMfClickAt||0)", v -> {
+                if (!wid.equals(mMfCapWindowId)) return;
+                if (!target.equals(mPushPnlSeedTarget)) {
+                    // seeding 目标已变（等待中 cur 换集）：重武装清旧候选/基线再点。
+                    armManifestCapture("pushwait");
+                    mMfCurTargetAtArm = true;
+                    mPushPnlSeedState = "";
+                    mPushPnlSeedTarget = target;
+                    String[] pp3 = musePnlParts(target);
+                    if (pp3 != null) clickSeedPnl(pp3, target);
+                    return;
+                }
+                String r = v == null ? "" : v.replace("\"", "").trim();
+                String state = r.replaceAll("\\|mfclick=\\d+$", "");
+                long ts = 0;
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\|ts=(\\d+)").matcher(state);
+                if (m.find()) ts = parseLongSafe(m.group(1));
+                boolean fresh = ts >= mMfArmAt && target.equals(mPushPnlSeedTarget);
+                if (fresh && !state.isEmpty()) {
+                    mResolveClickDiag = state;
+                    mPushPnlSeedState = state;
+                }
+                if (fresh && state.startsWith("clicked")) {
+                    noteManifestClick(ts);
+                    if (mMfClickAt == 0) noteManifestClick();
+                    logResolveDiag("pushwait-seed", -9);
+                    return;
+                }
+                if (fresh && state.startsWith("pending") && target.equals(mPushPnlSeedTarget)) {
+                    logResolveDiag("pushwait-seed-pending", -9);
+                    return;
+                }
+                if (System.currentTimeMillis() > mMfCapUntil) {
+                    armManifestCapture("pushwait");
+                    mMfCurTargetAtArm = true;
+                }
+                mPushPnlSeedTarget = target;
+                String[] pp2 = musePnlParts(target);
+                if (pp2 != null) clickSeedPnl(pp2, target);
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void clickSeedPnl(String[] pp, String target) {
+        try {
+            final String wid = mMfCapWindowId;
+            mBinding.web.evaluateJavascript(musePnlClickJs(pp[0], pp[1]), v -> {
+                // 回调绑窗口 id + 目标集，旧窗口/旧目标回调不写状态（终审 D）。
+                if (!wid.equals(mMfCapWindowId) || !target.equals(mPushPnlSeedTarget)) return;
+                String r = v == null ? "" : v.replace("\"", "");
+                long ts = 0;
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\|ts=(\\d+)").matcher(r);
+                if (m.find()) ts = parseLongSafe(m.group(1));
+                if (ts > 0 && ts < mMfArmAt) return;
+                mPushPnlSeedState = r;
+                mResolveClickDiag = r;
+                if (r.startsWith("clicked")) {
+                    noteManifestClick(ts);
+                    if (mMfClickAt == 0) noteManifestClick();
+                }
+                logResolveDiag("pushwait-seed", -9);
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    /** JS 桥报回清单文本：窗口/页身份/点后校验、完整性门、多候选裁决后试取。 */
+    private void onManifestCaptured(String text, String docUrl, String attrs) {
+        try {
+            if (text == null || attrs == null) return;
+            String[] ap = attrs.split("\\|", 5);
+            if (ap.length < 2) return;
+            String form = ap[0];
+            String id = ap[1];
+            long capTs = ap.length > 2 ? parseLongSafe(ap[2]) : 0;
+            long clickTs = ap.length > 3 ? parseLongSafe(ap[3]) : 0;
+            String respBase = ap.length > 4 ? ap[4] : "";
+            if (!id.equals(mMfCapWindowId) || System.currentTimeMillis() > mMfCapUntil + 5000) return;
+            if (!TextUtils.isEmpty(docUrl) && !TextUtils.isEmpty(mPushPageUrl)
+                    && !pushPageIdentity(docUrl).equals(pushPageIdentity(mPushPageUrl))
+                    && !sameSite(clickHostOf(docUrl), clickHostOf(mPushPageUrl))) return;
+            String t = text.replaceFirst("^\\uFEFF", "").replaceFirst("^\\s+", "");
+            if (!t.startsWith("#EXTM3U") || t.length() > 600000) return;
+            if (!manifestComplete(t, form)) {
+                logResolveDiag("mf-incomplete", -9);
+                return;
+            }
+            String base = respBase.startsWith("http://") || respBase.startsWith("https://")
+                    ? respBase : (!TextUtils.isEmpty(docUrl) ? docUrl : mPushPageUrl);
+            String[] analyzed = analyzeManifest(t, base);
+            long now = System.currentTimeMillis();
+            long capAt = capTs > 0 ? capTs : now;
+            boolean afterClick;
+            if (clickTs < 0) {
+                // 有快照且发起/建 buf 时未点集（编码 -1）：响应/续接时刻 capAt
+                // 再晚也不回落与当前点集时刻比较，只记基线（v6 终审 P1-1）；
+                // baselineExempt（点前 cur 即目标）下方保留。
+                afterClick = false;
+            } else if (clickTs >= mMfArmAt && clickTs > 0) {
+                afterClick = capAt >= clickTs - 50;
+                if (afterClick) noteManifestClick(clickTs);
+            } else {
+                // 同步形 clickTs=0（无快照）：捕获时刻即产生时刻，可与 Java
+                // 已知点集/落地时刻比较。
+                afterClick = mMfClickAt > 0 && capAt >= mMfClickAt - 50;
+            }
+            // 点前 cur 即目标（pushwait seeding）：点前捕获就是目标集，不扣基线。
+            boolean baselineExempt = mMfCurTargetAtArm && !afterClick;
+            if (baselineExempt) afterClick = true;
+            if (!afterClick) {
+                // 点集前捕获（旧集/广告预载）只记基线指纹，永不交付（复审 P1-1）。
+                if (analyzed != null) mMfBaselineFps.add(analyzed[6]);
+                logResolveDiag("mf-baseline", -9);
+                return;
+            }
+            if (analyzed == null) {
+                // analyze 拒为不结论（复审 P1-4）：不抑制 fallback，不冒充硬证据。
+                synchronized (mMfCands) {
+                    if (mMfCands.isEmpty()) {
+                        mMfCapForm = form;
+                        mMfCapAt = now;
+                        mMfCapTrial = 4;
+                    }
+                }
+                logResolveDiag("mf-analyze-fail", -9);
+                return;
+            }
+            if (!baselineExempt && mMfBaselineFps.contains(analyzed[6])) {
+                logResolveDiag("mf-baseline-hit", -9);
+                return;
+            }
+            MfCand cand = new MfCand();
+            cand.dataUri = analyzed[0];
+            cand.firstUrl = analyzed[1];
+            cand.form = form;
+            cand.segHost = clickHostOf(analyzed[1]);
+            cand.master = "1".equals(analyzed[2]);
+            cand.keyUrl = analyzed[3];
+            cand.mapUrl = analyzed[4];
+            cand.score = parseIntSafe(analyzed[5]);
+            cand.fp = analyzed[6];
+            cand.live = "1".equals(analyzed[7]);
+            cand.duration = parseDoubleSafe(analyzed[8]);
+            cand.lineage = analyzed[9];
+            cand.endList = "1".equals(analyzed[10]);
+            cand.adForm = "1".equals(analyzed[11]);
+            cand.hasMap = "1".equals(analyzed[12]);
+            cand.hosts = analyzed.length > 13 ? analyzed[13] : "";
+            cand.hostsUnknown = "*".equals(cand.hosts);
+            cand.keyList = analyzed.length > 15 ? analyzed[15] : cand.keyUrl;
+            cand.mapList = analyzed.length > 16 ? analyzed[16] : cand.mapUrl;
+            cand.uriList = analyzed.length > 17 ? analyzed[17] : "";
+            cand.baselineExempt = baselineExempt;
+            cand.textLen = t.length();
+            cand.at = now;
+            cand.capTs = capAt;
+            // 候选 clickTs 记有效点集/落地时刻（同步形 0 以 Java 已知时刻归一），
+            // 交付门只认 cand.clickTs，不再以 capTs 回落全局点集时刻。
+            cand.clickTs = baselineExempt ? clickTs
+                    : (clickTs >= mMfArmAt && clickTs > 0 ? clickTs : mMfClickAt);
+            boolean added;
+            synchronized (mMfCands) {
+                added = addMfCandidateLocked(cand);
+                pruneMfCandidatesLocked();
+                syncMfMirror();
+            }
+            logResolveDiag(added ? "mf-captured" : "mf-cand-held", -9);
+            if (added) trialManifest(cand);
+            if (mBinding != null && mBinding.web != null) mBinding.web.post(this::onManifestReady);
+        } catch (Throwable ignored) {}
+    }
+
+    /** lineage 前缀超集证明：a 的分片序列是 b 的真前缀（b 更完整）。 */
+    private static boolean seqStrictPrefix(String a, String b) {
+        return a != null && b != null && !a.isEmpty() && b.length() > a.length()
+                && b.startsWith(a + ",");
+    }
+
+    private static boolean seqPrefixOrEqual(String a, String b) {
+        return a != null && b != null && !a.isEmpty()
+                && (a.equals(b) || seqStrictPrefix(a, b));
+    }
+
+    /** 多候选裁决（终审 A）：评分不单独换集。removeIf 只认 trial3 硬失败；
+     * lineage 替换须分片序列前缀超集证明（旧候选已 trial2 可播时不先删，
+     * 等新候选试通后 prune 再剪）；同 fp 取更完整版（旧已可播且新非 ENDLIST
+     * 增益时保留旧）。返回新候选是否入列（需试取）。 */
+    private boolean addMfCandidateLocked(MfCand cand) {
+        for (MfCand old : mMfCands) {
+            if (old.fp.equals(cand.fp)) {
+                if (old.trial == 2 && !(cand.endList && !old.endList)) return false;
+                if (cand.textLen <= old.textLen && old.trial != 3) return false;
+                mMfCands.remove(old);
+                mMfCands.add(cand);
+                return true;
+            }
+        }
+        for (MfCand old : new java.util.ArrayList<>(mMfCands)) {
+            if (seqStrictPrefix(cand.lineage, old.lineage) && old.trial != 3) {
+                // 新候选是旧候选的真子集（更不完整）：不入列，旧硬失败除外。
+                return false;
+            }
+            if (seqStrictPrefix(old.lineage, cand.lineage)
+                    && !(cand.adForm && !old.adForm) && old.trial != 2) {
+                mMfCands.remove(old);
+            }
+        }
+        // 只剪硬失败旧候选；广告形新候选不靠此路清场。
+        if (!cand.adForm) mMfCands.removeIf(old -> old.trial == 3);
+        mMfCands.add(cand);
+        return true;
+    }
+
+    /** 支配剪枝（终审 A）：硬失败让位于非硬；adForm 仅自身 trial!=2 时
+     * 让位于非广告（已试通的短清单不被未证/同证的长清单静默剪掉，两份
+     * trial2 并存判歧义宁等）；ENDLIST supersede 仅同 lineage 前缀超集/
+     * 旧广告/硬失败；lineage 超集剪子集（超集未试通且子集已试通时暂留）。
+     * 剪后 >1 份即歧义。 */
+    private void pruneMfCandidatesLocked() {
+        if (mMfCands.size() > 1) {
+            boolean hasNonHard = false;
+            for (MfCand c : mMfCands) if (c.trial != 3) hasNonHard = true;
+            if (hasNonHard) mMfCands.removeIf(c -> c.trial == 3);
+        }
+        if (mMfCands.size() > 1) {
+            boolean hasNonAd = false;
+            for (MfCand c : mMfCands) if (!c.adForm) hasNonAd = true;
+            if (hasNonAd) mMfCands.removeIf(c -> c.adForm && c.trial != 2);
+        }
+        if (mMfCands.size() > 1) {
+            mMfCands.removeIf(old -> {
+                if (old.endList) return false;
+                for (MfCand c : mMfCands) {
+                    if (c == old || !c.endList) continue;
+                    // 广告形 ENDLIST 不 supersede 非广告直播（旧已硬失败除外）。
+                    if (c.adForm && !old.adForm && old.trial != 3) continue;
+                    if (old.adForm || old.trial == 3) return true;
+                    if (seqPrefixOrEqual(old.lineage, c.lineage)
+                            && !(old.trial == 2 && c.trial != 2)) return true;
+                }
+                return false;
+            });
+        }
+        if (mMfCands.size() > 1) {
+            mMfCands.removeIf(old -> {
+                for (MfCand c : mMfCands) {
+                    if (c == old) continue;
+                    if (seqStrictPrefix(old.lineage, c.lineage)
+                            && !(c.adForm && !old.adForm)
+                            && !(old.trial == 2 && c.trial != 2)) return true;
+                }
+                return false;
+            });
+        }
+        MfCand pick = null;
+        for (MfCand c : mMfCands) if (c.trial == 2 && !c.adForm) { pick = c; break; }
+        if (pick == null) for (MfCand c : mMfCands) if (!c.adForm) { pick = c; break; }
+        mMfCur = pick != null ? pick : (mMfCands.isEmpty() ? null : mMfCands.get(0));
+        mMfAmbiguous = mMfCands.size() > 1;
+    }
+
+    private static long parseLongSafe(String s) {
+        try { return Long.parseLong(s.trim()); } catch (Throwable e) { return 0; }
+    }
+
+    private static int parseIntSafe(String s) {
+        try { return Integer.parseInt(s.trim()); } catch (Throwable e) { return 0; }
+    }
+
+    private static double parseDoubleSafe(String s) {
+        try { return Double.parseDouble(s.trim()); } catch (Throwable e) { return 0; }
+    }
+
+    /** 完整性门：分片 TextDecoder 部分清单不冒充完整清单。master 须有变体 URI；
+     * 媒体须 EXTINF+分片成对，VOD 须 ENDLIST；直播整文本来源接受无尾换行，
+     * TextDecoder 续接直播须 ≥2 分片且换行收尾；TARGETDURATION+MEDIA-SEQUENCE
+     * 单分片直播放行。 */
+    private static boolean manifestComplete(String text, String form) {
+        try {
+            String up = text.toUpperCase(Locale.US);
+            boolean master = up.contains("#EXT-X-STREAM-INF");
+            boolean endList = up.contains("#EXT-X-ENDLIST");
+            int extinf = 0;
+            int segs = 0;
+            boolean lastWasExtinf = false;
+            for (String raw : text.split("\\r?\\n")) {
+                String line = raw.trim();
+                if (line.isEmpty()) continue;
+                if (line.toUpperCase(Locale.US).startsWith("#EXTINF")) { extinf++; lastWasExtinf = true; }
+                else if (!line.startsWith("#")) { segs++; lastWasExtinf = false; }
+            }
+            if (master) return segs >= 1;
+            if (extinf == 0 || segs == 0 || lastWasExtinf) return false;
+            if (endList) return segs >= 1;
+            if (up.contains("#EXT-X-TARGETDURATION") && up.contains("#EXT-X-MEDIA-SEQUENCE")
+                    && segs >= 1) return true;
+            if ("textdecoder".equals(form))
+                return segs >= 2 && (text.endsWith("\n") || text.endsWith("\r"));
+            return segs >= 2;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** 清单 URI 绝对化：URI 行与 URI= 属性（双/单/无引号、空格形）对响应/页地址
+     * 解析，只认 http/https（key 的 data: 保留）；任一 URI 非 URL 形/异 scheme、
+     * 或 key 方法非 NONE/AES-128 整份拒。METHOD 带空格按解析值记 keyUrl。
+     * 返回 {dataUri,首URI,master,keyUrl,mapUrl,score,fp,live,duration,lineage,
+     * endList,adForm,hasMap,hosts,segSeq,keyList,mapList,uriList}。
+     * fp = 全分片 scheme://host[:port]+路径（只剥 query，默认端口归一）+
+     * key/map 锚哈希；lineage = 分片 scheme://host[:port]+路径哈希
+     * 序列（前缀超集证明用）；hosts = 清单全部接收方 scheme://host[:port]
+     * （分片/变体/key/map/其它 URI 属性，>64 个记 "*" 未知）；keyList/mapList
+     * 为全部 distinct 锚（换行分隔），uriList 仅 master 变体清单（<=32）。 */
+    private static String[] analyzeManifest(String text, String base) {
+        try {
+            java.net.URI baseUri = new java.net.URI(base);
+            String[] lines = text.split("\\r?\\n");
+            if (lines.length > 20000) return null;
+            StringBuilder out = new StringBuilder(text.length() + 4096);
+            String first = "";
+            String keyUrl = "";
+            String mapUrl = "";
+            boolean master = false;
+            boolean endList = false;
+            boolean nestedPlaylist = false;
+            int uriCount = 0;
+            double duration = 0;
+            java.util.List<String> segPaths = new java.util.ArrayList<>();
+            java.util.List<String> keyUrls = new java.util.ArrayList<>();
+            java.util.List<String> mapUrls = new java.util.ArrayList<>();
+            java.util.List<String> uriUrls = new java.util.ArrayList<>();
+            java.util.LinkedHashSet<String> hosts = new java.util.LinkedHashSet<>();
+            java.util.regex.Pattern uriAttr = java.util.regex.Pattern.compile(
+                    "URI\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^,\\s]+))",
+                    java.util.regex.Pattern.CASE_INSENSITIVE);
+            for (String raw : lines) {
+                String line = raw.trim();
+                if (line.isEmpty()) continue;
+                if (line.startsWith("#")) {
+                    String up = line.toUpperCase(Locale.US);
+                    if (up.startsWith("#EXT-X-STREAM-INF") || up.startsWith("#EXT-X-I-FRAME-STREAM-INF")) master = true;
+                    // 嵌套清单（音频 rendition/I-frame）的分片接收方不在本清单内，记未知。
+                    if ((up.startsWith("#EXT-X-MEDIA") && up.contains("URI="))
+                            || up.startsWith("#EXT-X-I-FRAME-STREAM-INF"))
+                        nestedPlaylist = true;
+                    if (up.startsWith("#EXT-X-ENDLIST")) endList = true;
+                    if (up.startsWith("#EXTINF")) {
+                        try {
+                            String d = line.substring(7).replaceFirst("^:", "").split(",", 2)[0].trim();
+                            duration += Double.parseDouble(d);
+                        } catch (Throwable ignored) {}
+                    }
+                    boolean isKey = up.startsWith("#EXT-X-KEY") || up.startsWith("#EXT-X-SESSION-KEY");
+                    boolean aesKey = false;
+                    if (isKey) {
+                        java.util.regex.Matcher mm = java.util.regex.Pattern.compile(
+                                "METHOD\\s*=\\s*\"?([^,\"\\s]+)").matcher(up);
+                        String method = mm.find() ? mm.group(1) : "";
+                        if (!method.equals("NONE") && !method.equals("AES-128")) return null;
+                        aesKey = method.equals("AES-128");
+                    }
+                    boolean isMap = up.startsWith("#EXT-X-MAP");
+                    java.util.regex.Matcher m = uriAttr.matcher(line);
+                    StringBuffer sb = new StringBuffer();
+                    while (m.find()) {
+                        String u = m.group(1) != null ? m.group(1)
+                                : m.group(2) != null ? m.group(2) : m.group(3);
+                        u = u == null ? "" : u.trim();
+                        if (u.startsWith("data:")) {
+                            if (!isKey) return null;
+                            if (aesKey) {
+                                if (keyUrl.isEmpty()) keyUrl = u;
+                                if (!keyUrls.contains(u)) keyUrls.add(u);
+                            }
+                        } else {
+                            String abs = resolveManifestUri(baseUri, u);
+                            if (abs == null) return null;
+                            addManifestHost(hosts, abs);
+                            if (isKey && aesKey) {
+                                if (keyUrl.isEmpty()) keyUrl = abs;
+                                if (!keyUrls.contains(abs)) keyUrls.add(abs);
+                            }
+                            if (isMap) {
+                                if (mapUrl.isEmpty()) mapUrl = abs;
+                                if (!mapUrls.contains(abs)) mapUrls.add(abs);
+                            }
+                            u = abs;
+                        }
+                        m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement("URI=\"" + u + "\""));
+                    }
+                    m.appendTail(sb);
+                    out.append(sb).append('\n');
+                } else {
+                    String abs = resolveManifestUri(baseUri, line);
+                    if (abs == null) return null;
+                    uriCount++;
+                    if (first.isEmpty()) first = abs;
+                    addManifestHost(hosts, abs);
+                    segPaths.add(manifestSegId(abs));
+                    if (uriUrls.size() < 64) uriUrls.add(abs);
+                    out.append(abs).append('\n');
+                }
+            }
+            if (uriCount == 0 || first.isEmpty()) return null;
+            boolean live = !master && !endList;
+            int score = master ? 1200 + Math.min(uriCount, 50) * 2
+                    : live ? 900 + Math.min(uriCount, 100) * 2
+                    : 1500 + (int) Math.min(duration, 7200) + Math.min(uriCount, 500) * 2;
+            StringBuilder seq = new StringBuilder();
+            StringBuilder fpIn = new StringBuilder();
+            for (String sp : segPaths) {
+                if (seq.length() > 0) seq.append(',');
+                seq.append(sha256Hex(sp).substring(0, 12));
+                fpIn.append(sp).append('\n');
+            }
+            fpIn.append("|key\n");
+            for (String k : keyUrls) fpIn.append(anchorHashInput(k)).append('\n');
+            fpIn.append("|map\n");
+            for (String mp : mapUrls) fpIn.append(anchorHashInput(mp)).append('\n');
+            String fp = sha256Hex(fpIn.toString()).substring(0, 32);
+            boolean adForm = !master && endList && duration > 0 && duration < 90;
+            String dataUri = "data:application/vnd.apple.mpegurl;base64,"
+                    + android.util.Base64.encodeToString(out.toString().getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+            if (dataUri.length() > 900000) return null;
+            String hostsStr = hosts.size() > 64 || nestedPlaylist ? "*" : String.join(",", hosts);
+            String uriList = "";
+            if (master) {
+                java.util.List<String> variants = uriUrls.size() > 32
+                        ? uriUrls.subList(0, 32) : uriUrls;
+                uriList = String.join("\n", variants);
+                if (uriCount > 32) hostsStr = "*";
+            }
+            return new String[]{dataUri, first, master ? "1" : "0", keyUrl, mapUrl,
+                    String.valueOf(score), fp, live ? "1" : "0", String.valueOf(duration),
+                    seq.toString(), endList ? "1" : "0", adForm ? "1" : "0",
+                    mapUrl.isEmpty() ? "0" : "1", hostsStr, seq.toString(),
+                    String.join("\n", keyUrls), String.join("\n", mapUrls), uriList};
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private static String rawPathOf(String url) {
+        try {
+            String p = new java.net.URI(url).getRawPath();
+            return p == null ? "" : p;
+        } catch (Throwable e) {
+            return url == null ? "" : url;
+        }
+    }
+
+    /** 分片/锚身份串：scheme://host[:port]+路径（剥 query，默认端口归一；
+     * http 与 https 同 host 同路径不再同指纹/同 lineage）。 */
+    private static String manifestSegId(String url) {
+        try {
+            java.net.URI u = new java.net.URI(url);
+            String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.US);
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.US);
+            int port = u.getPort();
+            boolean defaultPort = ("https".equals(scheme) && port == 443)
+                    || ("http".equals(scheme) && port == 80);
+            return scheme + "://" + host
+                    + (port > 0 && !defaultPort ? ":" + port : "") + rawPathOf(url);
+        } catch (Throwable e) {
+            return clickHostOf(url) + rawPathOf(url);
+        }
+    }
+
+    /** key/map 锚哈希输入：http 锚取 scheme://host[:port]+路径（剥 query，
+     * token 轮换不换指纹），data: key 取本体哈希（key 字节身份）。 */
+    private static String anchorHashInput(String url) {
+        if (url == null) return "";
+        if (url.startsWith("data:")) return "data:" + sha256Hex(url).substring(0, 16);
+        return manifestSegId(url);
+    }
+
+    private static void addManifestHost(java.util.Set<String> hosts, String url) {
+        try {
+            java.net.URI u = new java.net.URI(url);
+            if (u.getScheme() == null || u.getHost() == null) return;
+            String h = u.getScheme().toLowerCase(Locale.US) + "://"
+                    + u.getHost().toLowerCase(Locale.US)
+                    + (u.getPort() > 0 ? ":" + u.getPort() : "");
+            if (hosts.size() <= 64) hosts.add(h);
+        } catch (Throwable ignored) {}
+    }
+
+    private static String sha256Hex(String s) {
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(s.getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format(Locale.US, "%02x", b));
+            return sb.toString();
+        } catch (Throwable e) {
+            return Integer.toHexString(s.hashCode());
+        }
+    }
+
+    private static String resolveManifestUri(java.net.URI base, String u) {
+        try {
+            if (u == null) return null;
+            u = u.trim().replace(" ", "%20");
+            if (u.isEmpty() || u.length() > 4096) return null;
+            for (int i = 0; i < u.length(); i++) {
+                char c = u.charAt(i);
+                if (c <= 0x20 || c == 0x7f || c == '"' || c == '<' || c == '>' || c == '\\') return null;
+            }
+            java.net.URI abs = base.resolve(u);
+            String scheme = abs.getScheme() == null ? "" : abs.getScheme().toLowerCase(Locale.US);
+            if (!scheme.equals("http") && !scheme.equals("https")) return null;
+            if (abs.getHost() == null || abs.getHost().isEmpty()) return null;
+            return abs.toString();
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** 试取（终审 C）：master 逐变体试（任一变体可播即过，全部变体硬失败才硬，
+     * 混合不结论）；媒体试全部 distinct key（<=8）+ map init（<=4）+ 首分片。
+     * 硬失败（3）须 2xx HTML/JSON 错误体正证据；形状不合/403/404/超时/key
+     * 未验通一律不结论（4）。master 试通时把变体媒体的 lineage/hosts/锚并回
+     * 候选（同 lineage 裁决与 cookie 接收方判定用）。 */
+    private void trialManifest(MfCand cand) {
+        if (cand == null || cand.dataUri.isEmpty() || cand.firstUrl.isEmpty()) return;
+        if (cand.trial == 1 || cand.trial == 2) return;
+        cand.trial = 1;
+        if (cand == mMfCur) syncMfMirror();
+        final String windowId = mMfCapWindowId;
+        final int gen = mMfCapTrialGen;
+        new Thread(() -> {
+            int result = 4;
+            String[] resolved = new String[6];
+            try {
+                result = trialManifestLevel(cand, cand.firstUrl, cand.master,
+                        cand.keyList, cand.mapList, cand.hasMap, cand.uriList, 0, resolved);
+            } catch (Throwable ignored) {}
+            final int resultFinal = result;
+            if (mBinding != null && mBinding.web != null) mBinding.web.post(() -> {
+                if (!windowId.equals(mMfCapWindowId) || gen != mMfCapTrialGen) return;
+                cand.trial = resultFinal;
+                if (resolved[0] != null && !resolved[0].isEmpty()) {
+                    cand.lineage = resolved[0];
+                    if (resolved[1] != null && !resolved[1].isEmpty()) {
+                        java.util.LinkedHashSet<String> hs = new java.util.LinkedHashSet<>();
+                        if (!cand.hosts.isEmpty() && !cand.hostsUnknown)
+                            for (String h : cand.hosts.split(",")) hs.add(h);
+                        for (String h : resolved[1].split(",")) hs.add(h);
+                        cand.hosts = hs.size() > 64 ? "*" : String.join(",", hs);
+                        // 变体截断/嵌套清单等已记未知不被试取合并清掉。
+                        cand.hostsUnknown = cand.hostsUnknown
+                                || "*".equals(cand.hosts)
+                                || "1".equals(resolved[5]);
+                    } else if ("1".equals(resolved[5])) {
+                        cand.hostsUnknown = true;
+                    }
+                    if (resolved[2] != null && !resolved[2].isEmpty()) cand.keyUrl = resolved[2];
+                    if (resolved[3] != null && !resolved[3].isEmpty()) cand.mapUrl = resolved[3];
+                    if (resolved[4] != null && !resolved[4].isEmpty()) {
+                        cand.firstUrl = resolved[4];
+                        cand.segHost = clickHostOf(resolved[4]);
+                    }
+                }
+                synchronized (mMfCands) {
+                    pruneMfCandidatesLocked();
+                    syncMfMirror();
+                }
+                logResolveDiag(resultFinal == 2 ? "mf-trial-ok"
+                        : resultFinal == 3 ? "mf-trial-hard" : "mf-trial-inconclusive", -9);
+                if (resultFinal == 2 && !mMfAmbiguous) onManifestReady();
+                else if (resultFinal == 3 && !mMfAmbiguous && mMfCur != null
+                        && mMfCur.trial == 2) onManifestReady();
+            });
+        }).start();
+    }
+
+    /** resolved: {lineage, hosts, keyUrl, mapUrl, firstUrl, hostsUnknownFlag}，
+     * master 试通/试遍时回填变体媒体信息。 */
+    private int trialManifestLevel(MfCand cand, String first, boolean master,
+                                   String keyList, String mapList, boolean hasMap,
+                                   String uriList, int depth, String[] resolved) {
+        if (depth > 2 || first == null || first.isEmpty()) return 4;
+        if (master) {
+            java.util.List<String> variants = new java.util.ArrayList<>();
+            if (uriList != null && !uriList.isEmpty())
+                for (String v : uriList.split("\n")) if (!v.isEmpty()) variants.add(v);
+            if (variants.isEmpty()) variants.add(first);
+            boolean anyHard = false;
+            boolean allHard = true;
+            boolean hostsIncomplete = variants.size() > 16;
+            java.util.LinkedHashSet<String> allHosts = new java.util.LinkedHashSet<>();
+            int tried = 0;
+            for (String variantUrl : variants) {
+                if (tried >= 16) break;
+                tried++;
+                Object[] r = fetchTrial(variantUrl, 600000, false);
+                int code = r == null ? 0 : (Integer) r[0];
+                if (code != 200 && code != 206) { allHard = false; hostsIncomplete = true; continue; }
+                byte[] buf = (byte[]) r[1];
+                int n = (Integer) r[2];
+                long vcl = r.length > 6 && r[6] instanceof Long ? (Long) r[6] : -1;
+                if (vcl > 600000) { allHard = false; hostsIncomplete = true; continue; }
+                if (isErrorBody(buf, n, (String) r[3])) { anyHard = true; continue; }
+                String variant = new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+                if (!variant.contains("#EXTM3U") || !manifestComplete(variant, "fetch")) {
+                    allHard = false; hostsIncomplete = true; continue;
+                }
+                String[] a = analyzeManifest(variant, (String) r[4]);
+                if (a == null) { allHard = false; hostsIncomplete = true; continue; }
+                if (!"*".equals(a[13]))
+                    for (String h : a[13].split(",")) allHosts.add(h);
+                else hostsIncomplete = true;
+                String[] sub = new String[6];
+                int vr = trialManifestLevel(cand, a[1], "1".equals(a[2]), a[15], a[16],
+                        "1".equals(a[12]), a[17], depth + 1, sub);
+                if (vr == 2) {
+                    resolved[0] = sub[0] != null && !sub[0].isEmpty() ? sub[0] : a[9];
+                    resolved[2] = sub[2] != null && !sub[2].isEmpty() ? sub[2] : a[3];
+                    resolved[3] = sub[3] != null && !sub[3].isEmpty() ? sub[3] : a[4];
+                    resolved[4] = sub[4] != null && !sub[4].isEmpty() ? sub[4] : a[1];
+                    // 其余变体清单继续取 hosts（cookie 接收方须全），不再试分片。
+                    for (String rest : variants) {
+                        if (rest.equals(variantUrl)) continue;
+                        Object[] rr = fetchTrial(rest, 600000, false);
+                        int rc = rr == null ? 0 : (Integer) rr[0];
+                        if (rc != 200 && rc != 206) { hostsIncomplete = true; continue; }
+                        long rcl = rr.length > 6 && rr[6] instanceof Long ? (Long) rr[6] : -1;
+                        if (rcl > 600000) { hostsIncomplete = true; continue; }
+                        String rv = new String((byte[]) rr[1], 0, (Integer) rr[2],
+                                java.nio.charset.StandardCharsets.UTF_8);
+                        String[] ra = rv.contains("#EXTM3U")
+                                ? analyzeManifest(rv, (String) rr[4]) : null;
+                        if (ra == null || "*".equals(ra[13])) { hostsIncomplete = true; continue; }
+                        for (String h : ra[13].split(",")) allHosts.add(h);
+                    }
+                    resolved[1] = String.join(",", allHosts);
+                    resolved[5] = hostsIncomplete ? "1" : "0";
+                    return 2;
+                }
+                if (vr == 3) anyHard = true;
+                else allHard = false;
+            }
+            resolved[1] = String.join(",", allHosts);
+            resolved[5] = hostsIncomplete ? "1" : "0";
+            if (!allHosts.isEmpty() && resolved[0] == null) resolved[0] = cand.lineage;
+            return anyHard && allHard ? 3 : 4;
+        }
+        boolean aes = keyList != null && !keyList.trim().isEmpty();
+        if (aes) {
+            int keyN = 0;
+            java.util.Set<String> seenKeys = new java.util.HashSet<>();
+            for (String keyUrl : keyList.split("\n")) {
+                if (keyUrl.isEmpty() || !seenKeys.add(anchorHashInput(keyUrl))) continue;
+                if (++keyN > 8) return 4; // distinct key 超上限未全验，不结论
+                int kr = trialKey(keyUrl);
+                if (kr == 3) return 3;
+                if (kr != 2) return 4;
+            }
+            if (keyN == 0) return 4;
+        }
+        if (mapList != null && !mapList.trim().isEmpty()) {
+            int mapN = 0;
+            java.util.Set<String> seenMaps = new java.util.HashSet<>();
+            for (String mapUrl : mapList.split("\n")) {
+                if (mapUrl.isEmpty() || !seenMaps.add(anchorHashInput(mapUrl))) continue;
+                if (++mapN > 4) return 4;
+                Object[] r = fetchTrial(mapUrl, 65536, true);
+                int code = r == null ? 0 : (Integer) r[0];
+                if (code != 200 && code != 206) return 4;
+                if (isErrorBody((byte[]) r[1], (Integer) r[2], (String) r[3])) return 3;
+                if (!isInitBox((byte[]) r[1], (Integer) r[2])) return 4;
+            }
+        }
+        Object[] r = fetchTrial(first, 65536, true);
+        int code = r == null ? 0 : (Integer) r[0];
+        if (code != 200 && code != 206) return 4;
+        long total = trialTotalLength(r);
+        return classifySegBytes((byte[]) r[1], (Integer) r[2], (String) r[3], aes,
+                code, hasMap, total);
+    }
+
+    /** 试取总长：Content-Range total 优先，其次 Content-Length；206 无 total
+     * 且读不满上限时按读到长度；200 读不满上限按读到长度。未知 -1。 */
+    private static long trialTotalLength(Object[] r) {
+        String range = (String) r[5];
+        if (range != null && range.contains("/")) {
+            String total = range.substring(range.lastIndexOf('/') + 1).trim();
+            if (!total.equals("*")) {
+                long v = parseLongSafe(total);
+                if (v > 0) return v;
+            }
+        }
+        long cl = r.length > 6 && r[6] instanceof Long ? (Long) r[6] : -1;
+        int code = (Integer) r[0];
+        int n = (Integer) r[2];
+        if (code == 200 && cl > 0) return cl;
+        if (n < 65536) return n;
+        if (cl > 0 && code == 206) return cl;
+        return -1;
+    }
+
+    /** key 试取：2 可播（恰 16 字节，ct 不作证据）/ 3 硬（2xx HTML/JSON
+     * 错误体）/ 4 不结论（非 2xx、长度不合、网络失败）。 */
+    private int trialKey(String keyUrl) {
+        try {
+            if (keyUrl.startsWith("data:")) {
+                int c = keyUrl.indexOf(',');
+                if (c < 0) return 4;
+                String meta = keyUrl.substring(5, c);
+                String body = keyUrl.substring(c + 1);
+                byte[] kb = meta.toLowerCase(Locale.US).contains("base64")
+                        ? android.util.Base64.decode(body, android.util.Base64.DEFAULT)
+                        : java.net.URLDecoder.decode(body, "UTF-8").getBytes("UTF-8");
+                return kb.length == 16 ? 2 : 4;
+            }
+            Object[] r = fetchTrial(keyUrl, 1024, false);
+            int code = r == null ? 0 : (Integer) r[0];
+            if (code != 200 && code != 206) return 4;
+            int n = (Integer) r[2];
+            if (isErrorBody((byte[]) r[1], n, (String) r[3])) return 3;
+            long cl = r.length > 6 && r[6] instanceof Long ? (Long) r[6] : -1;
+            if (cl > 0 && cl != 16) return 4;
+            return n == 16 ? 2 : 4;
+        } catch (Throwable e) {
+            return 4;
+        }
+    }
+
+    /** 试取请求：手动重定向（跨 host/降级剥 Authorization，Cookie 按目标
+     * URL 现取不剥）、Range 416 回落无 Range 重取、头按目标 URL 现取。
+     * 返回 {code,buf,n,contentType,finalUrl,contentRange,contentLength}。 */
+    private Object[] fetchTrial(String url, int maxBytes, boolean useRange) {
+        String cur = url;
+        Map<String, String> headers = validatedPushHeaders(cur);
+        for (int hop = 0; hop <= 5; hop++) {
+            java.net.HttpURLConnection conn = null;
+            try {
+                if (!cur.startsWith("http://") && !cur.startsWith("https://"))
+                    return new Object[]{0, new byte[0], 0, "", cur, null, -1L};
+                conn = (java.net.HttpURLConnection) new java.net.URL(cur).openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                conn.setInstanceFollowRedirects(false);
+                if (headers != null) {
+                    for (Map.Entry<String, String> e : headers.entrySet()) {
+                        if (e.getKey() != null && e.getValue() != null
+                                && !e.getKey().equalsIgnoreCase("Range"))
+                            conn.setRequestProperty(e.getKey(), e.getValue());
+                    }
+                }
+                if (useRange) conn.setRequestProperty("Range", "bytes=0-" + (maxBytes - 1));
+                int code = conn.getResponseCode();
+                if (code == 416 && useRange) {
+                    conn.disconnect();
+                    return fetchTrial(url, maxBytes, false);
+                }
+                if (code >= 300 && code < 400) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty() || hop == 5)
+                        return new Object[]{code, new byte[0], 0, "", cur, null, -1L};
+                    String next = new java.net.URI(cur).resolve(loc).toString();
+                    boolean downgrade = cur.regionMatches(true, 0, "https://", 0, 8)
+                            && next.regionMatches(true, 0, "http://", 0, 7);
+                    boolean crossHost = !clickHostOf(cur).equalsIgnoreCase(clickHostOf(next));
+                    headers = validatedPushHeaders(next);
+                    if ((downgrade || crossHost) && headers != null) {
+                        headers = new LinkedHashMap<>(headers);
+                        headers.keySet().removeIf(k -> k != null
+                                && k.equalsIgnoreCase("Authorization"));
+                    }
+                    cur = next;
+                    continue;
+                }
+                if (code != 200 && code != 206)
+                    return new Object[]{code, new byte[0], 0,
+                            conn.getContentType() == null ? "" : conn.getContentType(), cur,
+                            conn.getHeaderField("Content-Range"), (long) conn.getContentLength()};
+                java.io.InputStream in = conn.getInputStream();
+                byte[] buf = new byte[maxBytes];
+                int n = 0;
+                int r;
+                while (n < buf.length && (r = in.read(buf, n, buf.length - n)) > 0) n += r;
+                in.close();
+                String ct = conn.getContentType();
+                String cr = conn.getHeaderField("Content-Range");
+                return new Object[]{code, buf, n, ct == null ? "" : ct, cur, cr,
+                        (long) conn.getContentLength()};
+            } catch (Throwable e) {
+                return new Object[]{0, new byte[0], 0, "", cur, null, -1L};
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return new Object[]{0, new byte[0], 0, "", cur, null, -1L};
+    }
+
+    private static boolean isInitBox(byte[] buf, int n) {
+        if (n < 8 || looksLikeText(buf, n)) return false;
+        int off = 0;
+        for (int i = 0; i < 4 && off + 8 <= n; i++) {
+            String type = new String(buf, off + 4, 4, java.nio.charset.StandardCharsets.US_ASCII);
+            if (type.equals("ftyp") || type.equals("styp") || type.equals("moov")) return true;
+            long size = ((buf[off] & 0xffL) << 24) | ((buf[off + 1] & 0xffL) << 16)
+                    | ((buf[off + 2] & 0xffL) << 8) | (buf[off + 3] & 0xffL);
+            if (size < 8 || size > n) break;
+            off += (int) size;
+        }
+        return false;
+    }
+
+    private static boolean looksLikeText(byte[] buf, int n) {
+        int i = 0;
+        while (i < n && i < 16 && (buf[i] == ' ' || buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\t')) i++;
+        if (i >= n) return true;
+        byte c = buf[i];
+        return c == '<' || c == '{' || c == '[';
+    }
+
+    /** HTML/JSON 错误体正证据：首字节形 + 主体可打印 + 结构字符齐备，
+     * 密文字节偶然以 < { [ 开头不误判。ct 只作字节不明时的参考，不单独定硬。 */
+    private static boolean isErrorBody(byte[] buf, int n, String contentType) {
+        if (buf == null || n <= 0) return false;
+        int i = 0;
+        if (n >= 3 && (buf[0] & 0xff) == 0xef && (buf[1] & 0xff) == 0xbb
+                && (buf[2] & 0xff) == 0xbf) i = 3;
+        while (i < n && i < 64 && (buf[i] == ' ' || buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\t')) i++;
+        if (i >= n) return false;
+        byte c = buf[i];
+        if (c != '<' && c != '{' && c != '[') return false;
+        int lim = Math.min(n, i + 512);
+        int printable = 0;
+        boolean hasGt = false;
+        boolean hasQuote = false;
+        for (int k = i; k < lim; k++) {
+            int b = buf[k] & 0xff;
+            if (b == 0x09 || b == 0x0a || b == 0x0d || (b >= 0x20 && b < 0x7f) || b >= 0x80)
+                printable++;
+            if (buf[k] == '>') hasGt = true;
+            if (buf[k] == '"') hasQuote = true;
+        }
+        if (lim - i < 8 || printable * 10 < (lim - i) * 9) return false;
+        String ct = contentType == null ? "" : contentType.toLowerCase(Locale.US);
+        if (c == '<') return hasGt && (ct.contains("text/html") || i + 1 < n
+                && (Character.isLetter((char) buf[i + 1]) || buf[i + 1] == '!' || buf[i + 1] == '?'));
+        return hasQuote || ct.contains("application/json");
+    }
+
+    private static boolean hasMoofOrMdat(byte[] buf, int n) {
+        int off = 0;
+        for (int i = 0; i < 8 && off + 8 <= n; i++) {
+            String type = new String(buf, off + 4, 4, java.nio.charset.StandardCharsets.US_ASCII);
+            if (type.equals("moof") || type.equals("mdat")) return true;
+            long size = ((buf[off] & 0xffL) << 24) | ((buf[off + 1] & 0xffL) << 16)
+                    | ((buf[off + 2] & 0xffL) << 8) | (buf[off + 3] & 0xffL);
+            if (size < 8 || size > n - off) break;
+            off += (int) size;
+        }
+        return false;
+    }
+
+    /** 分片分类（终审 C）：2 认过 / 3 硬（HTML/JSON 错误体）/ 4 不结论。
+     * AES：key 已验通前提下总长 16 倍数且 >=32 认过，ct/密文字节不作硬证据，
+     * 长度不合/不明不结论。非 AES：认得的媒体形认过，其余形状不合不结论。 */
+    private static int classifySegBytes(byte[] buf, int n, String contentType, boolean aes,
+                                        int code, boolean hasMap, long total) {
+        if (isErrorBody(buf, n, contentType)) return 3;
+        if (aes) {
+            long len = total > 0 ? total : (n >= 65536 ? n : -1);
+            if (len >= 32 && len % 16 == 0) return 2;
+            return 4;
+        }
+        if (n >= 32 && n < 188) {
+            String type0 = new String(buf, 4, 4, java.nio.charset.StandardCharsets.US_ASCII);
+            if (type0.equals("moof")) return 2;
+            if (type0.equals("styp") || type0.equals("ftyp"))
+                return hasMap || hasMoofOrMdat(buf, n) ? 2 : 4;
+            if ((buf[0] & 0xff) == 0xff && (buf[1] & 0xf6) == 0xf0) return 2;
+            if (buf[0] == 'I' && buf[1] == 'D' && buf[2] == '3') return 2;
+            return 4;
+        }
+        if (n < 188) return 4;
+        if (buf[0] == 0x47 && n > 188 && buf[188] == 0x47 && (n <= 376 || buf[376] == 0x47)) return 2;
+        if (n > 196 && buf[4] == 0x47 && buf[196] == 0x47) return 2;
+        if (n > 204 && buf[0] == 0x47 && buf[204] == 0x47) return 2;
+        if (n >= 8) {
+            String type = new String(buf, 4, 4, java.nio.charset.StandardCharsets.US_ASCII);
+            if (type.equals("moof")) return n >= 32 ? 2 : 4;
+            // ftyp/styp 单独出现多为 init 段：同段有 moof/mdat 或清单有 EXT-X-MAP 才认。
+            if (type.equals("styp") || type.equals("ftyp"))
+                return n >= 32 && (hasMap || hasMoofOrMdat(buf, n)) ? 2 : 4;
+        }
+        if (n >= 3 && (buf[0] & 0xff) == 0xff && (buf[1] & 0xf6) == 0xf0) return 2;
+        if (n >= 3 && buf[0] == 'I' && buf[1] == 'D' && buf[2] == '3') return 2;
+        return 4;
+    }
+
+    private boolean manifestReady() {
+        if (mMfCur == null || mMfCapDataUri.isEmpty() || mMfCapTrial != 2) return false;
+        if (mMfCapDataUri.length() > 900000) return false;
+        long age = System.currentTimeMillis() - mMfCapAt;
+        return age < (mMfCapLive ? 30000 : 120000);
+    }
+
+    private boolean manifestReasonOk(String want) {
+        if ("pushwait".equals(want)) return "pushwait".equals(mMfCapReason);
+        if ("pageresolve".equals(want)) return mMfCapReason.startsWith("pageresolve");
+        return "resolve".equals(mMfCapReason) || mMfCapReason.startsWith("pageresolve");
+    }
+
+    /** 落地身份正证据：目标页须含区分集段（nid）且与当前页绑片+线+集一致；
+     * 无集段目标页（同页多集面板/详情页）不作身份背书。 */
+    private static boolean manifestIdentityOk(String cur, String target) {
+        if (cur == null || target == null || cur.isEmpty() || target.isEmpty()) return false;
+        String[] t = resolvePageParts(target);
+        if (t == null || t[3].isEmpty()) return false;
+        return resolvePageMatches(cur, target);
+    }
+
+    /** 交付身份门：歧义扣交付、基线扣交付（点前 cur 即目标的 baselineExempt
+     * 候选除外）、广告期短清单门、防抖、集校验。identityOk 须经
+     * manifestIdentityOk 背书。 */
+    private boolean manifestDeliverable(String want, int epSt, boolean identityOk) {
+        if (!manifestReady() || !manifestReasonOk(want)) return false;
+        if (mMfAmbiguous) return false;
+        MfCand curCand = mMfCur;
+        if (mMfBaselineFps.contains(mMfCapFp)
+                && !(curCand != null && curCand.baselineExempt)) return false;
+        if (System.currentTimeMillis() - mMfCapAt < 700) return false;
+        if (mPushAdPlaying && !mMfCapIsMaster && !mMfCapLive
+                && mMfCapDuration > 0 && mMfCapDuration < 90) return false;
+        if (epSt == 3 || epSt == 1) return true;
+        if (epSt == -1) return false;
+        MfCand c = mMfCur;
+        // 只认候选自身 clickTs（快照 -1 的候选仅 baselineExempt 可过），
+        // 删 capTs 与全局 mMfClickAt 的回落比较（v6 终审 P1-1）。
+        boolean afterClick = c != null && (c.baselineExempt
+                || (c.clickTs > 0 && c.capTs >= c.clickTs - 50));
+        if (epSt == 2) return afterClick;
+        if (epSt == 0) {
+            if (identityOk && afterClick) return true;
+            return afterClick && mResolveClickDiag.startsWith("clicked")
+                    && mResolveSegReqs >= 2
+                    && !mMfCapSegHost.isEmpty() && mMfCapSegHost.equalsIgnoreCase(mResolveSegHost);
+        }
+        return false;
+    }
+
+    /** 交付引用：data URI 本体进进程内 stash（存首分片+key+map 锚+pageUrl+
+     * 全部接收方 host/scheme），Intent/集表只带 musemf: 引用；体积超限不交付。
+     * 交付成功即主动 disarm hook（终审 F），头 cookie 按 stash 锚现取。 */
+    private String manifestDeliveryRef() {
+        if (!manifestReady() || mMfAmbiguous) return "";
+        String hosts = mMfCapHostsUnknown ? "*" : mMfCapHosts;
+        String ref = VideoActivity.stashManifest(mMfCapDataUri, mMfCapFirstUrl,
+                mMfCapKeyUrl, mMfCapMapUrl, mPushPageUrl, hosts);
+        if (!ref.isEmpty()) disarmManifestCapture();
+        return ref;
+    }
+
+    /** 硬证据降级：捕获清单试取硬不可播（2xx HTML/JSON 错误体正证据），
+     * 只有它抑制 fallback/reload；不结论与分片计数不抑制。 */
+    private boolean browserOnlyForm() {
+        return mMfCur != null && mMfCapTrial == 3 && !mMfCapForm.isEmpty() && !mMfAmbiguous;
+    }
+
+    /** 终局文案（fallback 耗尽后）：硬证据，或已点集且点后分片请求 ≥6 仍无流
+     * （捕获盲区）。seg≥6 只决定文案，不抑制 fallback。 */
+    private boolean browserOnlyFinal() {
+        if (browserOnlyForm()) return true;
+        return mResolveClickDiag.startsWith("clicked") && mResolveSegReqs >= 6;
+    }
+
+    /** 分片请求计数：只数有效点集/落地之后、只认分片扩展名；点前计数记基线。 */
+    private void noteResolveSegRequest(String reqUrl, WebResourceRequest request) {
+        try {
+            if (System.currentTimeMillis() > mMfCapUntil) return;
+            String path = request.getUrl().getPath();
+            if (path == null) return;
+            String low = path.toLowerCase(Locale.US);
+            boolean seg = low.endsWith(".ts") || low.endsWith(".m4s") || low.endsWith(".m4v")
+                    || low.endsWith(".aac") || low.endsWith(".mp3")
+                    || low.endsWith(".cmfv") || low.endsWith(".cmfa");
+            if (!seg || isPushStreamUrl(reqUrl)) return;
+            if (mMfClickAt == 0 || System.currentTimeMillis() < mMfClickAt) {
+                mResolveSegBase++;
+                return;
+            }
+            mResolveSegReqs++;
+            if (mResolveSegHost.isEmpty()) mResolveSegHost = clickHostOf(reqUrl);
+        } catch (Throwable ignored) {}
+    }
+
+    private void onManifestReady() {
+        if (mBrowserClickCallback != null) {
+            // 轮询链防倍增：撤掉待执行的轮询再立即跑一轮，恒单链。
+            if (mBrowserClickPoll != null && mBinding != null && mBinding.web != null)
+                mBinding.web.removeCallbacks(mBrowserClickPoll);
+            pollBrowserEpisodeClick(mBrowserClickSeq);
+        } else if (mPushPlayWaiting
+                && System.currentTimeMillis() - mMfReadyContinueAt > 800) {
+            mMfReadyContinueAt = System.currentTimeMillis();
+            if (mPushWaitDelayed != null && mBinding != null && mBinding.web != null)
+                mBinding.web.removeCallbacks(mPushWaitDelayed);
+            continuePushPlay(false);
+        }
+    }
+
     private static String[] musePnlParts(String epId) {
         if (epId == null || !epId.startsWith("musepnl")) return null;
         String body = epId.substring(7);
@@ -6779,7 +8347,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     private static String musePnlClickJs(String panelKey, String epName) {
         String pk = panelKey.replace("\\", "\\\\").replace("'", "\\'");
         String en = epName.replace("\\", "\\\\").replace("'", "\\'");
-        return "(function(){try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{if(!window.__museMuteOrig)window.__museMuteOrig=new WeakMap();if(!window.__museMuteOrig.has(vs[i]))window.__museMuteOrig.set(vs[i],{m:vs[i].muted,v:vs[i].volume});vs[i].muted=true;vs[i].volume=0;}catch(e){}}"
+        return "(function(){try{var gen=(window.__musePnlGen=(window.__musePnlGen||0)+1);try{window.__musePnlClickState='';window.__museMfClickAt=0;}catch(e){}var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{if(!window.__museMuteOrig)window.__museMuteOrig=new WeakMap();if(!window.__museMuteOrig.has(vs[i]))window.__museMuteOrig.set(vs[i],{m:vs[i].muted,v:vs[i].volume});vs[i].muted=true;vs[i].volume=0;}catch(e){}}"
             + "var pk='" + pk + "',en='" + en + "';"
             + "function clean(t){return String(t||'').replace(/\\s+/g,'').trim();}"
             + "function epNum(t){var s=clean(t);var m=s.match(/第(\\d{1,4})(?:集|话|回|期)/)||s.match(/^(\\d{1,4})(?:集|话|回|期)?$/);if(m)return parseInt(m[1],10);var cm=s.match(/第([零〇一二三四五六七八九十百千两]+)(?:集|话|回|期)/);if(!cm)return -1;var dg={'零':0,'〇':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9};var n=0,sec=0,num=0;for(var i=0;i<cm[1].length;i++){var ch=cm[1].charAt(i);if(dg[ch]!==undefined)num=dg[ch];else if(ch==='十'){sec+=(num||1)*10;num=0;}else if(ch==='百'){sec+=(num||1)*100;num=0;}else if(ch==='千'){sec+=(num||1)*1000;num=0;}}return sec+num;}"
@@ -6789,13 +8357,50 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             + "if(!panel){var pnls=document.querySelectorAll('[role=\\\"tabpanel\\\"]');for(var pi=0;pi<pnls.length;pi++){if(pnls[pi].id===pk){panel=pnls[pi];break;}}}"
             + "if(!tab&&panel){try{var ppar=panel.parentElement;var psibs=ppar?ppar.querySelectorAll('[role=\\\"tabpanel\\\"]'):[];var pidx=-1;for(var pj=0;pj<psibs.length;pj++)if(psibs[pj]===panel)pidx=pj;var panc=ppar;for(var pd=0;pd<4&&panc&&pidx>=0;pd++){var tgrps=panc.querySelectorAll('[role=\\\"tab\\\"],[data-toggle=\\\"tab\\\"]');var byPar=[];var found=null;for(var tg=0;tg<tgrps.length;tg++){var tp=tgrps[tg].parentElement;var grp=null;for(var bg=0;bg<byPar.length;bg++)if(byPar[bg].par===tp)grp=byPar[bg];if(!grp){grp={par:tp,tabs:[]};byPar.push(grp);}grp.tabs.push(tgrps[tg]);}var cand=[];for(var bk=0;bk<byPar.length;bk++)if(byPar[bk].tabs.length===psibs.length)cand.push(byPar[bk].tabs);if(cand.length===1)found=cand[0];if(found){tab=found[pidx];break;}panc=panc.parentElement;}}catch(e){}}"
             + "if(tab&&!panel){try{var par=tab.parentElement;var sibs=par?par.querySelectorAll('[role=\\\"tab\\\"],[data-toggle=\\\"tab\\\"]'):[];var idx=-1;for(var pk2=0;pk2<sibs.length;pk2++)if(sibs[pk2]===tab)idx=pk2;var anc=par;for(var dd=0;dd<4&&anc&&idx>=0;dd++){var pnls3=anc.querySelectorAll('[role=\\\"tabpanel\\\"]');if(pnls3.length===sibs.length){panel=pnls3[idx];break;}anc=anc.parentElement;}}catch(e){}}"
-            + "if(!panel)return 'not-found';"
-            + "function findBtn(){if(!panel)return null;var bs=panel.querySelectorAll('button,a');var want=epNum(en);for(var bi=0;bi<bs.length;bi++){var bt=clean(bs[bi].textContent);if(bt===clean(en)||bt.indexOf(clean(en))===0)return bs[bi];if(want>=0&&epNum(bt)===want)return bs[bi];}return null;}"
-            + "var btn=findBtn();var needTab=!btn||(panel&&panel.hidden);"
-            + "if(needTab&&tab){try{tab.click();}catch(e){}}"
-            + "if(btn&&!needTab){btn.click();return 'clicked';}"
-            + "var tries=0;var iv=setInterval(function(){tries++;var b2=findBtn();if(b2&&panel&&!panel.hidden){clearInterval(iv);try{b2.click();}catch(e){}}else if(tries>40){clearInterval(iv);}},300);"
-            + "return 'clicked';}catch(e){return 'error';}})()";
+            + "if(!panel){try{window.__musePnlClickState='not-found|ts='+Date.now();}catch(e){}return 'not-found';}"
+            + "function skipEl(el){try{var r=el.getAttribute('role')||'';if(r==='tab')return true;"
+            + "if(el.disabled||el.getAttribute('aria-disabled')==='true')return true;"
+            + "if(/(^|\\s)disabled(\\s|$)/.test(typeof el.className==='string'?el.className:''))return true;"
+            + "var p=el;while(p&&p!==panel){if(p.tagName==='THEAD')return true;"
+            + "try{if(typeof getComputedStyle==='function'){var cs=getComputedStyle(p);"
+            + "if(cs&&(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'))return true;}}catch(e){}"
+            + "p=p.parentElement;}"
+            + "return false;}catch(e){return false;}}"
+            + "function headerLike(bt){return /更新至|共\\d+集|全\\d+集/.test(bt);}"
+            + "function uniqCands(list){var out=[];for(var i=0;i<list.length;i++){var dup=false;"
+            + "for(var j=0;j<out.length;j++){try{if(out[j].contains&&out[j].contains(list[i])){dup=true;break;}"
+            + "if(list[i].contains&&list[i].contains(out[j])){out[j]=list[i];dup=true;break;}}catch(e){}}"
+            + "if(!dup)out.push(list[i]);}return out;}"
+            + "function findBtn(){if(!panel)return null;"
+            + "try{if(typeof getComputedStyle==='function'){var pcs=getComputedStyle(panel);"
+            + "if(pcs&&(pcs.display==='none'||pcs.visibility==='hidden'||pcs.visibility==='collapse'))return null;}}catch(e){}"
+            + "var bs=panel.querySelectorAll('button,a');var want=epNum(en);var ce=clean(en);"
+            + "var exact=[];for(var bi=0;bi<bs.length;bi++){if(!skipEl(bs[bi])&&clean(bs[bi].textContent)===ce)exact.push(bs[bi]);}"
+            + "exact=uniqCands(exact);if(exact.length===1)return exact[0];if(exact.length>1)return null;"
+            + "if(want>=0){var byNum=[];for(var bj=0;bj<bs.length;bj++){var bt2=clean(bs[bj].textContent);"
+            + "if(!skipEl(bs[bj])&&!headerLike(bt2)&&epNum(bt2)===want&&bt2.length<=ce.length+6)byNum.push(bs[bj]);}"
+            + "byNum=uniqCands(byNum);if(byNum.length===1)return byNum[0];if(byNum.length>1)return null;}"
+            + "var pref=null,prefN=0;for(var bk=0;bk<bs.length;bk++){var bt3=clean(bs[bk].textContent);"
+            + "if(!skipEl(bs[bk])&&!headerLike(bt3)&&bt3.indexOf(ce)===0&&bt3.length>ce.length&&!/[0-9]/.test(bt3.charAt(ce.length))){pref=bs[bk];prefN++;}}"
+            + "return prefN===1?pref:null;}"
+            + "function diag(st){var ta=0;try{ta=tab&&((tab.getAttribute('class')||'').match(/(^|\\s)(active|current|cur|selected|on)(\\s|$)/)||tab.getAttribute('aria-selected')==='true')?1:0;}catch(e){}"
+            + "var d=st+'|hidden='+(panel&&panel.hidden?1:0)+'|tab='+(tab?1:0)+'|active='+ta+'|ts='+Date.now();"
+            + "try{window.__musePnlClickState=d;}catch(e){}return d;}"
+            + "var done=false;"
+            + "function vis(el){try{return !!(el.getClientRects&&el.getClientRects().length);}catch(e){return false;}}"
+            + "function doBtn(b){if(done||!b)return false;done=true;var cts=Date.now();try{window.__museMfClickAt=cts;}catch(e){}"
+            + "try{b.click();try{window.__musePnlClickState='clicked|ts='+cts+'|hidden='+(panel&&panel.hidden?1:0);}catch(e){}return true;}catch(e){done=false;return false;}}"
+            + "function btnReady(b){return !!b&&(!panel.hidden||vis(b));}"
+            + "var btn=findBtn();var needTab=!btnReady(btn);"
+            + "if(needTab&&tab){try{tab.click();}catch(e){}btn=findBtn();}"
+            + "if(btnReady(btn)){return doBtn(btn)?diag('clicked'):diag('error');}"
+            + "var tries=0;var iv=setInterval(function(){if(gen!==window.__musePnlGen){clearInterval(iv);return;}tries++;"
+            + "try{if(panel&&panel.id){var np=document.getElementById(panel.id);if(np)panel=np;}}catch(e){}"
+            + "var b2=findBtn();if(btnReady(b2)){clearInterval(iv);"
+            + "if(doBtn(b2)){try{window.__musePnlClickState='clicked|lazy=1|ts='+(window.__museMfClickAt||Date.now())+'|hidden='+(panel&&panel.hidden?1:0);}catch(e){}}}"
+            + "else if(tries===10&&tab){try{tab.click();}catch(e){}}"
+            + "else if(tries>40){clearInterval(iv);try{window.__musePnlClickState='timeout|ts='+Date.now()+'|hidden='+(panel&&panel.hidden?1:0);}catch(e){}}},300);"
+            + "return diag('pending');}catch(e){try{window.__musePnlClickState='error|ts='+Date.now();}catch(e2){}return 'error';}})()";
     }
     /** gaze 类修：表里当前集的 musepnl id（无流等待时点当前集 seeding 用）。 */
     private String probeCurPnlId() {
@@ -6831,7 +8436,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                 + "if(!unit)continue;var dup=false;for(var dc=0;dc<cands.length;dc++)if(cands[dc].el===unit){dup=true;break;}"
                 + "if(!dup)cands.push({el:unit,click:el,vis:vis(unit)||vis(el)});}"
                 + "cands.sort(function(a,b){return (b.vis?1:0)-(a.vis?1:0);});"
-                + "for(var i2=0;i2<cands.length;i2++){try{cands[i2].click.click();return 'clicked';}catch(e){}try{cands[i2].el.click();return 'clicked';}catch(e){}}"
+                + "for(var i2=0;i2<cands.length;i2++){var pc=window.__museMfClickAt;try{window.__museMfClickAt=Date.now();}catch(e){}try{cands[i2].click.click();return 'clicked';}catch(e){}try{cands[i2].el.click();return 'clicked';}catch(e){try{window.__museMfClickAt=pc;}catch(e2){}}}"
                 + "return 'not-found';}catch(e){return 'error';}})()";
     }
 
@@ -6845,17 +8450,20 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         String btnName = museBtnName(episodeId);
         String[] nidParts = museNidParts(episodeId);
         String[] pnlParts = musePnlParts(episodeId);
-        String js = pnlParts != null ? musePnlClickJs(pnlParts[0], pnlParts[1]).replace("'clicked'", "'ok'").replace("'not-found'", "'missing'").replace("'error'", "'err'")
+        String js = pnlParts != null ? musePnlClickJs(pnlParts[0], pnlParts[1])
                 : nidParts != null && nidParts[1].matches("\\d{1,4}") ? museBareClickJs(Integer.parseInt(nidParts[1])).replace("'clicked'", "'ok'").replace("'not-found'", "'missing'").replace("'error'", "'err'")
                 : nidParts != null ? museNidClickJs(nidParts[0], nidParts[1]).replace("'clicked'", "'ok'").replace("'not-found'", "'missing'").replace("'error'", "'err'")
                 : bareEp >= 0 ? museBareClickJs(bareEp).replace("'clicked'", "'ok'").replace("'not-found'", "'missing'").replace("'error'", "'err'")
                 : btnName != null ? museBtnClickJs(btnName).replace("'clicked'", "'ok'").replace("'not-found'", "'missing'").replace("'error'", "'err'")
                 : "(function(){try{var b=document.querySelector('button[data-id=\""
-                + escapeBrowserClickId(episodeId) + "\"]');if(!b)return 'missing';b.click();return 'ok';}catch(e){return 'err';}})()";
+                + escapeBrowserClickId(episodeId) + "\"]');if(!b)return 'missing';try{window.__museMfClickAt=Date.now();}catch(e){}b.click();return 'ok';}catch(e){return 'err';}})()";
         mBinding.web.evaluateJavascript(js, value -> {
             if (seq != mBrowserClickSeq || mBrowserClickCallback == null) return;
             String r = value == null ? "" : value.replace("\"", "").trim();
-            if ("ok".equals(r)) {
+            mResolveClickDiag = r;
+            if ("ok".equals(r) || r.startsWith("clicked")) noteManifestClick();
+            logResolveDiag("click", -9);
+            if ("ok".equals(r) || r.startsWith("clicked") || r.startsWith("pending")) {
                 scheduleBrowserClickPoll(seq);
                 return;
             }
@@ -6899,6 +8507,9 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
 
     private void pollBrowserEpisodeClick(int seq) {
         if (seq != mBrowserClickSeq || mBrowserClickCallback == null) return;
+        // 提前续跑作废延时链，恒单链。
+        if (mBrowserClickPoll != null && mBinding != null && mBinding.web != null)
+            mBinding.web.removeCallbacks(mBrowserClickPoll);
         if (mBinding == null || mBinding.web == null) {
             finishBrowserEpisodeClick(seq, false, null, null);
             return;
@@ -6971,6 +8582,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             });
         } catch (Throwable ignored) {}
         long nowMs = SystemClock.uptimeMillis();
+        adoptPendingPushSniff();
+        readPnlClickState(false);
         // youzidj v11：decl 候选在场时探针节流 2s→1s，grant/集身份更快跟上。
         if (nowMs - mBrowserClickLastProbe > (mPushDeclMaster == null || mPushDeclMaster.isEmpty() ? 2000 : 1000)) {
             mBrowserClickLastProbe = nowMs;
@@ -7023,6 +8636,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             haveFreshCand = freshSniffR || freshMainR || (freshDeclR && declTrialOkCached(declR, validatedPushHeaders(declR)));
         } catch (Throwable ignored) {}
         if (!mBrowserClickReloaded && !declTrialSuppressesReload() && elapsedMs > 4000 && !haveFreshCand
+                && !browserOnlyForm()
                 && !(hasPushDeclMaster() && nowMs - mBrowserClickLastProbe < 1500)
                 && (mBrowserClickTriggeredAt == 0 || nowMs - mBrowserClickTriggeredAt > 4000)) {
             boolean routed = mPushPageUrl != null && !mPushPageUrl.isEmpty() && !mPushPageUrl.equals(mBrowserClickStartUrl);
@@ -7138,6 +8752,19 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         }
         boolean pageSniffOk = freshSniff && (mBrowserClickPageDone
                 || (mBrowserClickSniffSince > 0 && SystemClock.uptimeMillis() - mBrowserClickSniffSince >= BROWSER_CLICK_SNIFF_WAIT_MS));
+        // 加密清单捕获交付（同手机口径）：集校验合格或已点集+探针无信息等满 3 秒，epSt=-1 拒交。
+        boolean mfIdentity = mBrowserClickPageResolve
+                ? (mBrowserClickLanded && mBrowserClickPageDone
+                        && manifestIdentityOk(curWebUrl(), mBrowserClickPage))
+                : manifestIdentityOk(curWebUrl(), effTargetPage0);
+        if (manifestDeliverable(mBrowserClickPageResolve ? "pageresolve" : "resolve", epSt, mfIdentity)
+                && (!mBrowserClickPageResolve || (mBrowserClickLanded && mBrowserClickPageDone))) {
+            String mfUri = manifestDeliveryRef();
+            logResolveDiag("mf-deliver", epSt);
+            finishBrowserEpisodeClick(seq, true, mfUri, validatedPushHeaders(mfUri));
+            return;
+        }
+        if (epSt == -1 && !mMfCapDataUri.isEmpty()) logResolveDiag("mf-ep-mismatch", epSt);
         boolean haveCand = mBrowserClickPageResolve ? (mBrowserClickLanded && (pageMainOk || pageSniffOk || pageDeclOk)) : (freshSniff || freshMain || (freshDecl && declReady));
         if (haveCand) {
             String cand = mBrowserClickPageResolve ? (pageMainOk ? main : (pageSniffOk ? sniff : decl)) : (freshSniff ? sniff : (freshMain ? main : decl));
@@ -7168,7 +8795,12 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             }
         }
         if (SystemClock.uptimeMillis() > mBrowserClickDeadline) {
-            if (!mBrowserClickPageResolve && fallbackBrowserClickToPage(seq)) return;
+            logResolveDiag("timeout", epSt);
+            String mfMarkPage = mBrowserClickPageResolve ? mBrowserClickPage
+                    : pushEpPageUrl(mBrowserClickEpId);
+            if (browserOnlyForm()) markBrowserOnly("timeout", mfMarkPage, mBrowserClickEpId);
+            else if (!mBrowserClickPageResolve && fallbackBrowserClickToPage(seq)) return;
+            else if (browserOnlyFinal()) markBrowserOnly("timeout", mfMarkPage, mBrowserClickEpId);
             finishBrowserEpisodeClick(seq, false, null, null);
             return;
         }
@@ -7185,6 +8817,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     }
 
     private void cancelBrowserEpisodeClick() {
+        // 交付/超时/取消主动 disarm 清单 hook（终审 F）；新一单随后重新武装。
+        disarmManifestCapture();
         if (mBrowserClickPoll != null && mBinding != null && mBinding.web != null) {
             mBinding.web.removeCallbacks(mBrowserClickPoll);
         }
@@ -7576,7 +9210,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             } catch (Throwable ignored) {
             }
         }
-        PushMultiRes.offer(stream, kvsLines != null ? "" : filterTierDefs(stream, mPushHlsDefs), mPushDeclMaster);
+        if (!stream.startsWith("data:") && !stream.startsWith("musemf:")) PushMultiRes.offer(stream, kvsLines != null ? "" : filterTierDefs(stream, mPushHlsDefs), mPushDeclMaster);
         // push v49/v33：登记候选请求头（原样嗅到 → Referer=当前页 → 不带 Referer），PushMultiRes 取清单时按序试。
         offerPushHeaderSets(stream, stream != null && stream.equals(mPushDeclMaster));
         VideoActivity.startWithHeaders(this, stream, headers, title, flag, episode, null, mPushPageUrl, browserLines, pushPic, origin, vid, sid, nid, metaContent, metaYear, metaArea);
