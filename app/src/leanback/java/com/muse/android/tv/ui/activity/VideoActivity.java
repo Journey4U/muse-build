@@ -916,11 +916,12 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
             boolean webMultiRes = getSite().isWebSource() && !useParse && !result.needParse();
             if ((webMultiRes || (SiteApi.PUSH.equals(getKey()) && getIntent().hasExtra("browserPage"))) && url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
                 showProgress();
-                PushMultiRes.upgrade(url, result.getHeader(), upgraded -> {
+                final String pushUrl = url;
+                PushMultiRes.upgrade(pushUrl, result.getHeader(), upgraded -> {
                     if (isHostFinishing() || seq != mWebResolveSeq) return;
                     // 2026-11-30 A（麦田 NB 推送第一集）：推送地址已失效（取回都是 2xx 非清单，限时地址被浏览器用过/过期）→
                     // 不交失效地址，改用该集播放页现解（HttpEpisodeResolver，NB 走 art.php 只取一次存本机）；现解失败照原地址起播。
-                    String stalePage = SiteApi.PUSH.equals(getKey()) ? pushStalePage(url) : null;
+                    String stalePage = SiteApi.PUSH.equals(getKey()) ? pushStalePage(pushUrl) : null;
                     if (stalePage != null) {
                         PushMultiRes.note("推送落地：地址已失效，按播放页现解 " + stalePage);
                         HttpEpisodeResolver.resolveFresh(this, stalePage, getIntent().getStringExtra("browserOrigin"), getIntent().getStringExtra("browserVid"), new HttpEpisodeResolver.Callback() {
@@ -957,20 +958,20 @@ public class VideoActivity extends PlaybackActivity implements VodPlaybackHost, 
                                     @Override
                                     public void onFailed() {
                                         if (isHostFinishing() || seq != mWebResolveSeq) return;
-                                        applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                                        applyPushHeaders(result, PushMultiRes.chosenHeaders(pushUrl));
                                         startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                                     }
                                 });
                                 if (!requested) {
-                                    applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                                    applyPushHeaders(result, PushMultiRes.chosenHeaders(pushUrl));
                                     startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                                 }
                             }
                         });
                         return;
                     }
-                    if (!TextUtils.isEmpty(upgraded) && !upgraded.equals(url)) result.setUrl(upgraded);
-                    applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                    if (!TextUtils.isEmpty(upgraded) && !upgraded.equals(pushUrl)) result.setUrl(upgraded);
+                    applyPushHeaders(result, PushMultiRes.chosenHeaders(pushUrl));
                     startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                 });
                 return;
