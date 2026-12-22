@@ -69,6 +69,16 @@ import okhttp3.ResponseBody;
  * 10s 有界）、2160 档 BANDWIDTH 估计抬到实测之上、日志记各档状态码。4k 档保留
  * 可选、默认档仍 ≤1080（WPA d 标记），不改播放器全局选档。
  *
+ * SPA 换片单档修（2026-12-22，通用不认站名）：Next 类站首片整页加载时档位表在
+ * 内嵌 script 里，SPA 换片后新片数据只在 RSC fetch 响应里、不进 script，旧文档
+ * script 仍残留 DOM——探针要么返回旧片表（不含推送地址、contains 拒绝合成），
+ * 要么盖章排除后空表，后续影片全单档。修法：WPA 登记当前页（offerPage），合成
+ * 前档位表不足/不含推送地址且推送地址为清单形时回取当前页 HTML（页面 cookie
+ * 只发同 host、总时限 5s、读取上限 2.5MB、失败/空表负缓存），只扫 script 内
+ * 挂在档位表键名下的对象 run（广告四查与探针同口径），多候选评分选优、同分
+ * 异表歧义整拒，只认含推送地址的那组（exact contains 不放宽），同高多址丢高、
+ * 默认档口径与 WPA filterTierDefs 一致。回取失败照原地址单档。
+ *
  * query 漂移身份放宽已撤回（2026-12-21）：曾放宽合成 contains 到同 host+path
  * （query 签名漂移容忍），三轮审计收紧强身份段/弱形排除/挥发数值门后仍有整类
  * 漏判（hd1080i/128kbps slug、分隔符日期挥发等），认形面追不完；且实测 getav
@@ -109,6 +119,12 @@ public final class PushMultiRes {
     private static final ExecutorService EXEC = Executors.newFixedThreadPool(4);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Map<String, Offer> OFFERS = lru(16);
+    private static final Map<String, PageInfo> PAGES = lru(16);
+    // 页回取负缓存（审计 P1-5）：无档位表站不每集重复回取整页。键=host+path
+    // （失败 60s/空表 300s）与 host（空表 90s），值=过期时刻。成功即清。
+    private static final Map<String, Long> PAGE_NEG = lru(32);
+    private static final long PAGE_FETCH_DEADLINE_MS = 5000; // 回取+抽取总时限（含重定向）
+    private static final int PAGE_MAX_BYTES = 2500000; // 页 HTML 读取上限
     private static final Map<String, String> DONE = lru(32);
     private static final Map<String, List<Map<String, String>>> HEADER_SETS = lru(16);
     private static final Map<String, Map<String, String>> CHOSEN = lru(32);
@@ -133,11 +149,30 @@ public final class PushMultiRes {
         final String url;
         final int height;
         final boolean def;
+        final String group;
 
         Def(String url, int height, boolean def) {
+            this(url, height, def, "");
+        }
+
+        Def(String url, int height, boolean def, String group) {
             this.url = url;
             this.height = height;
             this.def = def;
+            this.group = group == null ? "" : group;
+        }
+    }
+
+    /** SPA 换片页回取登记：推送地址 → 当前页地址 + 页面 cookie/UA（只发给页面 host）。 */
+    private static final class PageInfo {
+        final String pageUrl;
+        final String cookie;
+        final String ua;
+
+        PageInfo(String pageUrl, String cookie, String ua) {
+            this.pageUrl = pageUrl;
+            this.cookie = cookie;
+            this.ua = ua;
         }
     }
 
@@ -160,6 +195,7 @@ public final class PushMultiRes {
         boolean truncated; // 正文未读至 EOF/被截断（媒体形接受，主清单形不收/回落全量）
         boolean truncatedFallback; // 截断后已回落全量取（日志用）
         boolean capped; // 首取已触 FULL_MAX_BYTES 上限停读（不再二次全量取）
+        String location = ""; // 3xx Location（页回取手动重定向用）
 
         Fetched(int code, String text, String finalUrl) {
             this.code = code;
@@ -204,6 +240,7 @@ public final class PushMultiRes {
         } catch (Throwable ignored) {
         }
         STALE.remove(stream);
+        PAGES.remove(stream); // 新 offer 作废旧页登记，WPA 紧接着 offerPage 重登记当前页
         CHOSEN.remove(stream); // youzidj v4：offer 同清 CHOSEN，与声明对齐
         DONE.remove(stream); // youzidj v3：重推必重试头，不吃旧 DONE
         String dm = declMaster == null ? "" : declMaster;
@@ -212,6 +249,14 @@ public final class PushMultiRes {
             return;
         }
         OFFERS.put(stream, new Offer(defs, dm));
+        DONE.remove(stream);
+    }
+
+    /** SPA 换片修：登记当前页，档位表不足/不含推送地址时回取页 HTML 现抽档位。主线程调用。 */
+    public static void offerPage(String stream, String pageUrl, String cookie, String ua) {
+        if (TextUtils.isEmpty(stream) || TextUtils.isEmpty(pageUrl)
+                || !(pageUrl.startsWith("http://") || pageUrl.startsWith("https://"))) return;
+        PAGES.put(stream, new PageInfo(pageUrl, cookie == null ? "" : cookie, ua == null ? "" : ua));
         DONE.remove(stream);
     }
 
@@ -271,7 +316,10 @@ public final class PushMultiRes {
         }
         Offer offer = OFFERS.get(url);
         List<Map<String, String>> sets = HEADER_SETS.get(url);
-        if (offer == null && sets == null && !isM3u8(url)) {
+        PageInfo page = PAGES.get(url);
+        // 终审 P1：offerPage 登记不能把 mp4/非清单形拖进 upgrade——doUpgrade
+        // 对非清单取头会误判 STALE 改道现解；非清单形恢复基线早退原样播。
+        if (offer == null && sets == null && (page == null || !tierUrl(url)) && !isM3u8(url)) {
             cb.onResult(url);
             return;
         }
@@ -280,7 +328,7 @@ public final class PushMultiRes {
             EXEC.execute(() -> {
                 String out = url;
                 try {
-                    out = doUpgrade(url, h, offer, sets);
+                    out = doUpgrade(url, h, offer, sets, page);
                 } catch (Throwable e) {
                     log("多画质升级异常，照原地址播放：" + e.getClass().getSimpleName());
                 }
@@ -294,7 +342,7 @@ public final class PushMultiRes {
         }
     }
 
-    private static String doUpgrade(String url, Map<String, String> headers, Offer offer, List<Map<String, String>> sets) {
+    private static String doUpgrade(String url, Map<String, String> headers, Offer offer, List<Map<String, String>> sets, PageInfo page) {
         Fetched self;
         STALE.remove(url);
         if (sets != null && sets.size() >= 2) {
@@ -404,13 +452,23 @@ public final class PushMultiRes {
         if (offer != null && offer.defs.size() >= 2) {
             boolean contains = false;
             for (Def d : offer.defs) if (d.url.equals(url)) contains = true;
-            if (!contains) {
-                log("站方多档列表不含推送地址，不合成，照原地址播放");
+            if (contains) {
+                String local = synthesize(offer.defs, headers, url);
+                if (local != null) return local;
                 return url;
             }
-            String local = synthesize(offer.defs, headers);
-            if (local != null) return local;
-            return url;
+            log("站方多档列表不含推送地址（SPA 换片旧表嫌疑），回取当前页现抽");
+        }
+        // 3b. SPA 换片：档位表为空/旧片时回取当前页 HTML 现抽，只认含推送地址的组。
+        // 审计 P1-5：只清单形推送地址（.m3u8/index.txt 类）才回取——mp4 等非清单形
+        // 不可能 exact 出现在档位表里，回取必空，纯多一次整页请求，不触发。
+        if (page != null && tierUrl(url)) {
+            List<Def> pageDefs = fetchPageTierDefs(url, page);
+            if (pageDefs.size() >= 2) {
+                String local = synthesize(pageDefs, headers, url);
+                if (local != null) return local;
+                return url;
+            }
         }
         log("未找到多画质来源，照原地址播放（单档）");
         return url;
@@ -542,7 +600,7 @@ public final class PushMultiRes {
                 || cand.contains("." + stem + "-") || cand.contains("." + stem + "_") || cand.contains("." + stem + ".");
     }
 
-    private static String synthesize(List<Def> defs, Map<String, String> headers) {
+    private static String synthesize(List<Def> defs, Map<String, String> headers, String stream) {
         final Fetched[] got = new Fetched[defs.size()];
         final String[] codes = new String[defs.size()]; // 各档取回状态（日志定位用）
         final long deadline = System.currentTimeMillis() + SYNTH_WAIT_MS;
@@ -550,11 +608,14 @@ public final class PushMultiRes {
         for (int i = 0; i < defs.size(); i++) {
             final int idx = i;
             final String u = defs.get(i).url;
+            // 审计 P1-4：逐档取清单按推送地址→档位地址剥跨注册域 Cookie/Auth，
+            // 页抽取/探针表里的异 host 档位不带推送凭证（同口径 decl 候选）。
+            final Map<String, String> tierHeaders = stripCrossHostCreds(headers, stream, u);
             try {
                 EXEC.execute(() -> {
                     try {
                         long left = deadline - System.currentTimeMillis();
-                        Fetched f = fetch(u, headers, Math.max(300, Math.min(TIMEOUT_MS, left)));
+                        Fetched f = fetch(u, tierHeaders, Math.max(300, Math.min(TIMEOUT_MS, left)));
                         codes[idx] = codeName(f);
                         // getav 类站修：偶发 5xx/429/408/网络错/超时重试一次（其余 4xx
                         // 是确定拒绝、2xx 非清单是形态问题，都不重试）；重试仍在 10s 总等待内，
@@ -563,7 +624,7 @@ public final class PushMultiRes {
                             try { Thread.sleep(250); } catch (InterruptedException ignored) { }
                             left = deadline - System.currentTimeMillis();
                             if (left > 800) {
-                                Fetched f2 = fetch(u, headers, Math.min(TIMEOUT_MS, left));
+                                Fetched f2 = fetch(u, tierHeaders, Math.min(TIMEOUT_MS, left));
                                 codes[idx] = codes[idx] + "→" + codeName(f2);
                                 f = f2; // 首取已失败，重试结果为准（日志保留两次状态码）
                             }
@@ -1119,6 +1180,571 @@ public final class PushMultiRes {
         return f;
     }
 
+    /**
+     * SPA 换片页回取：取当前页 HTML（页面 cookie 只发页面同 host，Accept-Language
+     * 由 fetchOnce 补），抽档位表。重定向到异 host/异路径仍可抽——身份靠抽出组
+     * exact 含推送地址证明，不靠页址；抽不出/不含返回空表照原地址单档。
+     * 审计 P1-3/P1-5：cookie 只保留同 host 且 https 不降级的重定向（子域/IP
+     * 异址都剥，getCookie 合并串分不清 host-only/domain）；回取+抽取总时限
+     * PAGE_FETCH_DEADLINE_MS、读取上限 PAGE_MAX_BYTES；失败/空表负缓存，
+     * 无档位表站不每集重复回取。
+     */
+    static List<Def> fetchPageTierDefs(String stream, PageInfo page) {
+        List<Def> empty = new ArrayList<>();
+        try {
+            long now = System.currentTimeMillis();
+            String exactKey = pageNegExactKey(page.pageUrl);
+            String hostKey = pageNegHostKey(page.pageUrl);
+            if (pageNegActive(exactKey, now) || pageNegActive(hostKey, now)) {
+                log("回取当前页负缓存命中，跳过回取，照原地址播放");
+                return empty;
+            }
+            long deadline = now + PAGE_FETCH_DEADLINE_MS;
+            Map<String, String> h = new LinkedHashMap<>();
+            h.put("Accept", "text/html,application/xhtml+xml,*/*;q=0.8");
+            if (!TextUtils.isEmpty(page.ua)) h.put("User-Agent", page.ua);
+            if (!TextUtils.isEmpty(page.cookie)) h.put("Cookie", page.cookie);
+            // 手动跟重定向（最多 3 跳）：cookie 只留同 host 且不降级，
+            // 其余一律剥，页面登录态不外送（fetchOnce 自动重定向会原样带头）。
+            Fetched f = null;
+            String cur = page.pageUrl;
+            for (int hop = 0; hop <= 3; hop++) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 300) {
+                    f = new Fetched(-1, "", cur);
+                    break;
+                }
+                f = fetchOnce(cur, h, left, false, true, false, PAGE_MAX_BYTES);
+                if (f.code < 300 || f.code >= 400 || TextUtils.isEmpty(f.location)) break;
+                String next = resolve(cur, f.location);
+                if (!next.startsWith("http://") && !next.startsWith("https://")) break;
+                boolean downgrade = cur.regionMatches(true, 0, "https://", 0, 8)
+                        && next.regionMatches(true, 0, "http://", 0, 7);
+                String ch = hostOf(cur), nh = hostOf(next);
+                if (downgrade || ch == null || nh == null
+                        || !normHost(ch).equals(normHost(nh))) h.remove("Cookie");
+                cur = next;
+                if (hop == 3) f = new Fetched(-1, "", cur);
+            }
+            if (f == null || f.code < 200 || f.code >= 300 || TextUtils.isEmpty(f.text)) {
+                PAGE_NEG.put(exactKey, System.currentTimeMillis() + 60000);
+                log("回取当前页抽档位失败 code=" + (f == null ? -1 : f.code) + "，照原地址播放");
+                return empty;
+            }
+            List<Def> defs = extractTierDefs(f.text, f.finalUrl.isEmpty() ? page.pageUrl : f.finalUrl, stream, deadline);
+            if (defs.isEmpty()) {
+                long t2 = System.currentTimeMillis();
+                PAGE_NEG.put(exactKey, t2 + (f.truncated ? 60000 : 300000));
+                if (!f.truncated) PAGE_NEG.put(hostKey, t2 + 90000);
+            } else {
+                PAGE_NEG.remove(exactKey);
+                PAGE_NEG.remove(hostKey);
+            }
+            log("回取当前页抽档位 " + defs.size() + " 档" + (defs.isEmpty() ? "（不含推送地址/无档位表），照原地址播放" : ""));
+            return defs;
+        } catch (Throwable e) {
+            return empty;
+        }
+    }
+
+    private static String normHost(String host) {
+        return host == null ? "" : host.toLowerCase(Locale.ROOT).replaceAll("\\.+$", "");
+    }
+
+    private static String pageNegExactKey(String pageUrl) {
+        String host = hostOf(pageUrl);
+        String q = "";
+        try {
+            String query = Uri.parse(pageUrl).getQuery();
+            if (query != null && !query.isEmpty()) q = "?" + query;
+        } catch (Throwable ignored) {
+        }
+        return normHost(host) + pathOf(pageUrl) + q;
+    }
+
+    private static String pageNegHostKey(String pageUrl) {
+        return "host:" + normHost(hostOf(pageUrl));
+    }
+
+    private static boolean pageNegActive(String key, long now) {
+        Long exp = PAGE_NEG.get(key);
+        if (exp == null) return false;
+        if (exp > now) return true;
+        PAGE_NEG.remove(key);
+        return false;
+    }
+
+    // 探针档位抽取同口径：对象 run（对象间只有逗号）、url/label 键整类、广告对象
+    // 四查断 run、组键（标签残余+纯组值+version/lang/group/line/edition/codec/
+    // audio/source/server/cdn）、同组 title/ep 身份不一致整表拒。页回取比探针更严
+    // （审计 P1-2）：只扫 script 内容（注释/noscript/template 不在面内）、run 须
+    // 挂在档位表键名下（videoSources/mediaDefinitions/qualityList 等整类，推荐
+    // 列表形不认）、全部候选评分选优、同分异表歧义整拒、同高多址（非推送档）
+    // 丢该高不 first-wins。只返回含推送地址的那组，组过滤/默认与 WPA
+    // filterTierDefs 一致。纯函数供夹具直测。
+    static List<Def> extractTierDefs(String html, String base, String stream) {
+        return extractTierDefs(html, base, stream, System.currentTimeMillis() + PAGE_FETCH_DEADLINE_MS);
+    }
+
+    static List<Def> extractTierDefs(String html, String base, String stream, long deadlineMs) {
+        List<Def> empty = new ArrayList<>();
+        try {
+            if (TextUtils.isEmpty(html) || TextUtils.isEmpty(stream)) return empty;
+            String t = html.replace("\\u0026", "&").replace("\\u002F", "/").replace("\\u002f", "/")
+                    .replace("\\u003D", "=").replace("\\u003d", "=")
+                    .replace("\\/", "/").replace("\\\"", "\"").replace("&amp;", "&");
+            if (t.length() > 3000000) t = t.substring(0, 3000000);
+            // 独立审计 P1-2：注释/noscript/template/script 一律线性扫描——
+            // (?s)<!--.*?--> 类正则在未闭合标记成串时二次方退化（80KB 未闭合
+            // 注释实测 10s），deadline 检查在对象循环里救不了它。未闭合块
+            // 视为块内容至文末丢弃（不在抽取面内，宁少档不挂死）。
+            String low = tierLower(t);
+            t = stripTierBlocks(t, low, "<!--", "-->");
+            low = tierLower(t);
+            t = stripTierBlocks(t, low, "<noscript", "</noscript");
+            low = tierLower(t);
+            t = stripTierBlocks(t, low, "<template", "</template");
+            low = tierLower(t);
+            List<List<TierObj>> runs = new ArrayList<>();
+            int scanned = 0;
+            int sp = 0;
+            while (true) {
+                if (System.currentTimeMillis() > deadlineMs) return empty;
+                int so = low.indexOf("<script", sp);
+                if (so < 0) break;
+                int after = so + 7;
+                if (after < low.length()) {
+                    char c = low.charAt(after);
+                    if (c != '>' && c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '/') {
+                        sp = after;
+                        continue;
+                    }
+                }
+                int gt = low.indexOf('>', after);
+                if (gt < 0) break;
+                int close = low.indexOf("</script", gt + 1);
+                if (close < 0) break;
+                String sc = t.substring(gt + 1, close);
+                sp = close + 8;
+                if (sc.length() < 2) continue;
+                Matcher m = TIER_OBJ.matcher(sc);
+                List<TierObj> run = new ArrayList<>();
+                int runStart = -1;
+                int lastEnd = -1;
+                while (m.find()) {
+                    if ((++scanned & 255) == 0 && System.currentTimeMillis() > deadlineMs) return empty;
+                    TierObj to = parseTierObj(m.group(), base);
+                    if (to == null) {
+                        if (run.size() >= 2 && tierListContext(sc, runStart)) runs.add(run);
+                        run = new ArrayList<>();
+                        runStart = -1;
+                        lastEnd = -1;
+                        continue;
+                    }
+                    if (lastEnd >= 0 && !TIER_RUN_GAP.matcher(sc.substring(lastEnd, m.start())).matches()) {
+                        if (run.size() >= 2 && tierListContext(sc, runStart)) runs.add(run);
+                        run = new ArrayList<>();
+                        runStart = -1;
+                    }
+                    if (run.isEmpty()) runStart = m.start();
+                    boolean dup = false;
+                    for (TierObj x : run) if (x.url.equals(to.url) && x.group.equals(to.group)) dup = true;
+                    if (!dup && run.size() < 16) run.add(to);
+                    lastEnd = m.end();
+                }
+                if (run.size() >= 2 && tierListContext(sc, runStart)) runs.add(run);
+            }
+            // 全部候选评分选优：高度数 > 档数；同分异表歧义整拒（宁单档不播错集）
+            List<Def> best = null;
+            int bestHeights = -1;
+            int bestSize = -1;
+            String bestSig = "";
+            boolean ambiguous = false;
+            for (List<TierObj> r : runs) {
+                List<Def> cand = tierCandidate(r, stream);
+                if (cand == null) continue;
+                java.util.Set<Integer> hs = new java.util.HashSet<>();
+                List<String> sigParts = new ArrayList<>();
+                for (Def d : cand) {
+                    hs.add(d.height);
+                    sigParts.add(d.height + "|" + d.url);
+                }
+                Collections.sort(sigParts);
+                String sig = joinTier(sigParts, ";");
+                if (sig.equals(bestSig)) continue;
+                int nh = hs.size();
+                if (nh > bestHeights || (nh == bestHeights && cand.size() > bestSize)) {
+                    best = cand;
+                    bestHeights = nh;
+                    bestSize = cand.size();
+                    bestSig = sig;
+                    ambiguous = false;
+                } else if (nh == bestHeights && cand.size() == bestSize) {
+                    ambiguous = true;
+                }
+            }
+            if (ambiguous) {
+                log("回取当前页档位表多候选同分歧义，不合成，照原地址播放");
+                return empty;
+            }
+            return best == null ? empty : best;
+        } catch (Throwable e) {
+            return empty;
+        }
+    }
+
+    /** run 是否挂在档位表键名下：run 首对象前须是 key: [ / key = [，键名按
+     * 驼峰/下划线分词后含档位表词（sources/quality/definitions/renditions/
+     * variants/streams/resolutions/tiers/levels/transcodes/encodes/bitrates/
+     * formats/hls 整类）。推荐列表（items/recommendations/data/list）不认。 */
+    private static boolean tierListContext(String sc, int runStart) {
+        if (runStart <= 0) return false;
+        int from = Math.max(0, runStart - 200);
+        Matcher m = TIER_LIST_CTX.matcher(sc.substring(from, runStart));
+        if (!m.find()) return false;
+        String key = m.group(1);
+        boolean hit = false;
+        for (String part : key.replace('_', ' ').replace('-', ' ')
+                .replaceAll("([a-z0-9])([A-Z])", "$1 $2").toLowerCase(Locale.ROOT).split("\\s+")) {
+            // 独立审计 P2：键名含推荐/广告负词整拒（relatedSources 扁平混入别片档位）
+            if (part.matches("related|recommend|recommendations?|preview|trailer|promo|ads?|sponsored")) return false;
+            if (part.matches("sources?|quality|qualities|definitions?|renditions?|variants?|streams?|resolutions?|tiers?|levels?|transcodes?|encodes?|bitrates?|formats?|hls")) hit = true;
+        }
+        return hit;
+    }
+
+    /** 单个 run → 候选档位表（含推送地址组），不合格返回 null。 */
+    private static List<Def> tierCandidate(List<TierObj> r, String stream) {
+        Map<String, java.util.Set<String>> tiByG = new LinkedHashMap<>();
+        Map<String, java.util.Set<String>> epByG = new LinkedHashMap<>();
+        java.util.Set<Integer> heights = new java.util.HashSet<>();
+        boolean hasStream = false;
+        String streamGroup = null;
+        boolean crossGroup = false;
+        for (TierObj x : r) {
+            heights.add(x.height);
+            if (!x.title.isEmpty()) {
+                java.util.Set<String> v = tiByG.get(x.group);
+                if (v == null) tiByG.put(x.group, v = new java.util.HashSet<>());
+                v.add(x.title);
+            }
+            if (!x.ep.isEmpty()) {
+                java.util.Set<String> v = epByG.get(x.group);
+                if (v == null) epByG.put(x.group, v = new java.util.HashSet<>());
+                v.add(x.ep);
+            }
+            if (x.url.equals(stream)) {
+                hasStream = true;
+                if (streamGroup == null) streamGroup = x.group;
+                else if (!streamGroup.equals(x.group)) crossGroup = true;
+            }
+        }
+        if (crossGroup) return null; // 同地址属多组身份不可判，跳过此 run 看其他候选
+        if (!hasStream || heights.size() < 2) return null;
+        for (java.util.Set<String> v : tiByG.values()) if (v.size() >= 2) return null;
+        for (java.util.Set<String> v : epByG.values()) if (v.size() >= 2) return null;
+        // 同组同高多址：推送档在其中留推送档，否则整高丢弃不 first-wins
+        // （广告/别片同高档混入时切该高不播错，审计 P1-1/P1-2）。
+        Map<Integer, Def> byHeight = new LinkedHashMap<>();
+        Map<Integer, java.util.Set<String>> urlsByHeight = new LinkedHashMap<>();
+        for (TierObj x : r) {
+            if (!x.group.equals(streamGroup)) continue;
+            java.util.Set<String> urls = urlsByHeight.get(x.height);
+            if (urls == null) urlsByHeight.put(x.height, urls = new java.util.HashSet<>());
+            urls.add(x.url);
+            Def prev = byHeight.get(x.height);
+            if (prev == null || stream.equals(x.url)) byHeight.put(x.height, new Def(x.url, x.height, false, x.group));
+        }
+        List<Def> out = new ArrayList<>();
+        for (Map.Entry<Integer, Def> e : byHeight.entrySet()) {
+            java.util.Set<String> urls = urlsByHeight.get(e.getKey());
+            if (urls.size() > 1 && !urls.contains(stream)) continue;
+            out.add(e.getValue());
+        }
+        if (out.size() < 2) return null;
+        Def def = null;
+        for (Def d : out) if (d.height > 0 && d.height <= 1080 && (def == null || d.height > def.height)) def = d;
+        List<Def> marked = new ArrayList<>();
+        for (Def d : out) marked.add(new Def(d.url, d.height, d == def, d.group));
+        Collections.sort(marked, (a, b) -> {
+            int c = Boolean.compare(stream.equals(b.url), stream.equals(a.url));
+            if (c != 0) return c;
+            c = Boolean.compare(b.def, a.def);
+            if (c != 0) return c;
+            return Integer.compare(b.height, a.height);
+        });
+        if (marked.size() > MAX_DEFS) marked = new ArrayList<>(marked.subList(0, MAX_DEFS));
+        boolean still = false;
+        for (Def d : marked) if (d.url.equals(stream)) still = true;
+        return still && marked.size() >= 2 ? marked : null;
+    }
+
+    private static String joinTier(java.util.Collection<String> parts, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (sb.length() > 0) sb.append(sep);
+            sb.append(p);
+        }
+        return sb.toString();
+    }
+
+    private static final class TierObj {
+        final String url;
+        final int height;
+        final String group;
+        final String title;
+        final String ep;
+
+        TierObj(String url, int height, String group, String title, String ep) {
+            this.url = url;
+            this.height = height;
+            this.group = group;
+            this.title = title;
+            this.ep = ep;
+        }
+    }
+
+    // 抽取全部正则静态预编译（审计 P1-5：逐对象 Pattern.compile 拖慢抽取）
+    /** ASCII 小写副本（等长对位；String.toLowerCase 对个别 Unicode 字符改长度）。 */
+    private static String tierLower(String t) {
+        char[] a = t.toCharArray();
+        for (int i = 0; i < a.length; i++) if (a[i] >= 'A' && a[i] <= 'Z') a[i] = (char) (a[i] + 32);
+        return new String(a);
+    }
+
+    /** 线性剥离 open..close 块（注释/noscript/template）：未闭合块丢至文末。
+     * low 为 t 的小写副本（同长对位，ASCII 标记定位用）。 */
+    private static String stripTierBlocks(String t, String low, String open, String close) {
+        int first = low.indexOf(open);
+        if (first < 0) return t;
+        StringBuilder sb = new StringBuilder(t.length());
+        int pos = 0;
+        int idx = first;
+        while (idx >= 0) {
+            sb.append(t, pos, idx).append(' ');
+            int end = low.indexOf(close, idx + open.length());
+            if (end < 0) return sb.toString();
+            int gt = close.endsWith(">") ? end + close.length() - 1
+                    : low.indexOf('>', end + close.length());
+            if (gt < 0) return sb.toString();
+            pos = gt + 1;
+            idx = low.indexOf(open, pos);
+        }
+        sb.append(t, pos, t.length());
+        return sb.toString();
+    }
+
+    private static final Pattern TIER_OBJ = Pattern.compile("\\{[^{}]{0,1600}?\\}");
+    private static final Pattern TIER_RUN_GAP = Pattern.compile("\\s*,\\s*");
+    private static final Pattern TIER_LIST_CTX = Pattern.compile(
+            "(?:^|[^A-Za-z0-9_$])[\"']?([A-Za-z_$][A-Za-z0-9_$-]{0,40})[\"']?\\s*[:=]\\s*\\[\\s*$");
+    private static final Pattern TIER_URL_KEY = Pattern.compile(
+            "(?i)(?:^|[{,\\s])['\"]?(url|src|file|href|path|stream|playUrl|play_url|videoUrl|video_url|hlsUrl|streamUrl|manifest|playlist|uri|link|hls|m3u8|playlistUrl|stream_url|contentUrl|source|hls_url|manifestUrl|file_url|playbackUrl|manifest_url|fileUrl)['\"]?\\s*:\\s*['\"]([^'\"\\s]+)['\"]");
+    private static final Pattern TIER_LABEL_KEY = Pattern.compile(
+            "(?i)(?:^|[{,\\s])['\"]?(type|kind|name|label|qualityLabel|quality|res|resolution|size|height|title|format|variant|profile|rendition|clarity|id)['\"]?\\s*:\\s*['\"]?([^'\",}\\s][^'\",}]{0,47})");
+    private static final Pattern TIER_AD_TRUE = Pattern.compile(
+            "(?i)['\"]?([A-Za-z][A-Za-z0-9_-]{0,24})['\"]?\\s*[:=]\\s*['\"]?(true|1|yes)['\"]?(?=[,}\\s])");
+    private static final Pattern TIER_AD_TRUE_KEY = Pattern.compile(
+            "ad|ads|isad|hasad|is(sponsored|advert\\w*|ads)|advert\\w*|sponsor\\w*|commercial|iscommercial|preroll|midroll|postroll|promo|ispromo|preview|ispreview|trailer|istrailer|teaser|sample|issample");
+    private static final Pattern TIER_AD_VALUE = Pattern.compile(
+            "(?i)(?:^|[{,\\s])['\"]?(?:type|kind|category|name|label|format|variant|source|profile|contentType|videoType|mediaType|tag|role)['\"]?\\s*:\\s*['\"]([^'\"]{1,40})['\"]");
+    private static final Pattern TIER_AD_VALUE_WORD = Pattern.compile(
+            "(?i)(?:^|[^a-z])(preroll|midroll|postroll|sponsored|trailers?|preview|teaser|promo|advert\\w*)(?:[^a-z]|$)");
+    private static final Pattern TIER_AD_WM = Pattern.compile(
+            "(?i)(?:^|[{,\\s])['\"]?(?:type|kind|category|format|variant|source|profile|contentType|videoType|mediaType|tag|role)['\"]?\\s*:\\s*['\"]([^'\"]{1,40})['\"]");
+    private static final Pattern TIER_AD_WM_WORD = Pattern.compile(
+            "(?i)(?:^|[^a-z])(ads?|commercial|sponsor)(?:[^a-z]|$)");
+    private static final Pattern TIER_AD_PREVIEW = Pattern.compile(
+            "(?i)(?:^|[{,\\s])['\"]?(?:previewUrl|preview_url|trailerUrl|trailer_url)['\"]?\\s*:\\s*['\"]([^'\"\\s]+)['\"]");
+    private static final Pattern TIER_AD_PREVIEW_EXT = Pattern.compile("(?i)(\\.m3u8|\\.txt)([?#]|$)");
+    private static final Pattern TIER_URL_AD_PATH = Pattern.compile(
+            "(?i)(?:^|[/_.-])(preview|trailer|teaser|sample|ad|ads|sponsor|sponsored|promo|preroll|midroll|commercial|advertising|advert)(?:[/_.-]|$)|(?:^|[/_.-])(?:ad|ads)[0-9]");
+    private static final Pattern TIER_LABEL_AD = Pattern.compile("(?i)preview|trailer|sample|teaser|thumb|sprite");
+    private static final Pattern TIER_TITLE = Pattern.compile(
+            "(?i)(?:^|[{,\\s])['\"]?(?:title|name|vod_name|videoTitle|movieTitle)['\"]?\\s*:\\s*['\"]([^'\"]{1,80})['\"]");
+    private static final Pattern TIER_EP = Pattern.compile(
+            "(?i)(?:^|[{,\\s])['\"]?(?:episode|ep|part|nid|chapter)(?:Id|_id|Name|Title|No|Index|_no)?['\"]?\\s*:\\s*['\"]?([^'\",}]{1,24})");
+    private static final Pattern TIER_NUM = Pattern.compile("[0-9]+");
+    private static final Pattern TIER_PURE_GROUP = Pattern.compile(
+            "(?i)(?:^|[{,\\s])['\"]?(?:type|kind|format|variant|profile|rendition|label)['\"]?\\s*:\\s*['\"]([^'\"]{1,16})['\"]");
+    private static final String[] TIER_GROUP_KEY_NAMES = {"version", "lang", "language", "group", "line", "edition", "codec", "audio", "source", "server", "cdn"};
+    private static final Pattern[] TIER_GROUP_KEYS = new Pattern[TIER_GROUP_KEY_NAMES.length];
+    static {
+        for (int i = 0; i < TIER_GROUP_KEY_NAMES.length; i++) {
+            TIER_GROUP_KEYS[i] = Pattern.compile(
+                    "(?i)(?:^|[{,\\s])['\"]?" + TIER_GROUP_KEY_NAMES[i] + "['\"]?\\s*:\\s*['\"]?([^'\",}]{1,24})");
+        }
+    }
+    private static final Pattern TIER_FPS = Pattern.compile("[0-9]{3,4}[pP]([0-9]{2,3})(?![0-9])");
+    private static final Pattern TIER_HEIGHT_P = Pattern.compile("([0-9]{3,4})[pP](?:[0-9]{2,3})?(?![0-9])");
+    private static final Pattern TIER_HEIGHT_X = Pattern.compile("([0-9]{3,4})[xX]([0-9]{3,4})");
+    private static final Pattern TIER_HEIGHT_K = Pattern.compile("(?:^|[^0-9a-zA-Z])([248])[kK](?![0-9a-zA-Z])");
+    private static final Pattern TIER_HTTP = Pattern.compile("(?i)^https?://");
+    private static final Pattern TIER_TXT_NAME = Pattern.compile("(index|playlist|master|manifest|main|stream|hls|video|play)\\.txt");
+    private static final Pattern TIER_GRP_X = Pattern.compile("[0-9]{3,4}[xX][0-9]{3,4}");
+    private static final Pattern TIER_GRP_P = Pattern.compile("[0-9]{3,4}p(?:[0-9]{2,3})?");
+    private static final Pattern TIER_GRP_BPS = Pattern.compile("[0-9]+(?:kbps|mbps|bps|k)(?![0-9a-z])");
+    private static final Pattern TIER_GRP_K = Pattern.compile("[248]k(?![0-9a-z])");
+    private static final Pattern TIER_GRP_WORD = Pattern.compile("ultrahd|fullhd|uhd|fhd|hd|sd|high|medium|low|ultra");
+    private static final Pattern TIER_GRP_CN = Pattern.compile("标清|高清|超清|蓝光|原画|流畅|极清|清晰");
+    private static final Pattern TIER_GRP_KEEP = Pattern.compile("[^a-z0-9\\u4e00-\\u9fff]+");
+
+    private static TierObj parseTierObj(String o, String base) {
+        try {
+            // 广告四查与探针 isAdObj 逐字同口径（审计 P1-1：wm/previewUrl 两查补齐）
+            Matcher am = TIER_AD_TRUE.matcher(o);
+            while (am.find()) {
+                String k = am.group(1).toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
+                if (TIER_AD_TRUE_KEY.matcher(k).matches()) return null;
+            }
+            Matcher vm = TIER_AD_VALUE.matcher(o);
+            while (vm.find()) {
+                String v = vm.group(1);
+                if (TIER_AD_VALUE_WORD.matcher(v).find()
+                        && !TIER_HEIGHT_P.matcher(v).lookingAt()) return null;
+            }
+            Matcher wm = TIER_AD_WM.matcher(o);
+            while (wm.find()) {
+                String v = wm.group(1);
+                if (TIER_AD_WM_WORD.matcher(v).find()
+                        || v.contains("广告") || v.contains("推广") || v.contains("赞助")) return null;
+            }
+            Matcher pm0 = TIER_AD_PREVIEW.matcher(o);
+            if (pm0.find() && TIER_AD_PREVIEW_EXT.matcher(pm0.group(1)).find()) return null;
+            String url = "";
+            int uScore = -1;
+            Matcher um = TIER_URL_KEY.matcher(o);
+            while (um.find()) {
+                String cand = resolve(base, um.group(2));
+                if (!tierUrl(cand)) continue;
+                String pathOnly = cand.split("[?#]")[0];
+                if (TIER_URL_AD_PATH.matcher(pathOnly).find()) continue;
+                int us = um.group(1).matches("(?i)url|src|file|hlsUrl|streamUrl|playUrl|play_url|videoUrl|video_url|manifest|playlist|playlistUrl|hls|m3u8|stream") ? 2 : 1;
+                if (us > uScore) {
+                    uScore = us;
+                    url = cand;
+                }
+            }
+            String label = "";
+            int height = 0;
+            int lbScore = -1;
+            List<String> rests = new ArrayList<>();
+            Matcher lm = TIER_LABEL_KEY.matcher(o);
+            while (lm.find()) {
+                String key = lm.group(1);
+                String v = lm.group(2).trim();
+                int hh = tierHeightOf(v);
+                if (hh == 0) continue;
+                if (v.matches("[0-9]{3,4}") && !key.matches("(?i)quality|qualityLabel|height|res|resolution|size|clarity")) continue;
+                if (v.length() > 24) continue;
+                String rest = tierGroupOf(v);
+                if (rest.length() > (key.matches("(?i)title|name") ? 6 : 12)) continue;
+                if (!rest.isEmpty() && !key.matches("(?i)id|title") && !rests.contains(rest)) rests.add(rest);
+                int ls = (key.matches("(?i)type|quality|qualityLabel") ? 40
+                        : key.matches("(?i)kind|rendition|clarity") ? 30
+                        : key.matches("(?i)label|name") ? 20
+                        : key.matches("(?i)format|variant|profile|size|res|resolution|height") ? 10 : 0)
+                        + (!rest.isEmpty() ? 1 : 0);
+                if (ls > lbScore) {
+                    lbScore = ls;
+                    label = v;
+                    height = hh;
+                }
+            }
+            if (url.isEmpty() || height < 144 || height > 4320) return null;
+            if (TIER_LABEL_AD.matcher(label).find()) return null;
+            // title/ep 身份（探针同口径）
+            java.util.TreeSet<String> tis = new java.util.TreeSet<>();
+            Matcher tm = TIER_TITLE.matcher(o);
+            while (tm.find()) {
+                String iv = tierIdentOf(tm.group(1));
+                if (iv.length() > 1) tis.add(iv);
+            }
+            java.util.TreeSet<String> eps = new java.util.TreeSet<>();
+            Matcher em = TIER_EP.matcher(o);
+            while (em.find()) {
+                String ev = em.group(1).trim().toLowerCase(Locale.ROOT);
+                Matcher nums = TIER_NUM.matcher(ev);
+                List<String> ns = new ArrayList<>();
+                while (nums.find()) {
+                    // 去前导零归一，不 parseInt（时间戳形 episodeId 溢出断 run，审计 P2）
+                    String n = nums.group().replaceFirst("^0+(?!$)", "");
+                    ns.add(n);
+                }
+                String norm = !ns.isEmpty()
+                        ? joinTier(ns, "-") + "|" + ev.replaceAll("[0-9]+", "").replaceAll("[^a-z\\u4e00-\\u9fff]+", "")
+                        : tierIdentOf(ev);
+                if (!norm.isEmpty()) eps.add(norm);
+            }
+            // 纯组值（type/kind/... 无高度值）+ 分组字段
+            Matcher pm = TIER_PURE_GROUP.matcher(o);
+            while (pm.find()) {
+                if (tierHeightOf(pm.group(1)) != 0) continue;
+                String pv = tierIdentOf(pm.group(1));
+                if (!pv.isEmpty() && !pv.matches("hls|mpegurl|video|audio|main|movie|film|stream|application|mp4|dash")
+                        && !rests.contains(pv)) rests.add(pv);
+            }
+            Collections.sort(rests);
+            StringBuilder g = new StringBuilder(joinTier(rests, "+"));
+            for (int i = 0; i < TIER_GROUP_KEYS.length; i++) {
+                Matcher gm = TIER_GROUP_KEYS[i].matcher(o);
+                if (gm.find()) g.append('+').append(TIER_GROUP_KEY_NAMES[i]).append(tierIdentOf(gm.group(1)));
+            }
+            Matcher fps = TIER_FPS.matcher(label);
+            if (fps.find()) g.append('f').append(fps.group(1));
+            return new TierObj(url, height, g.toString(), joinTier(tis, "|"), joinTier(eps, "|"));
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private static boolean tierUrl(String u) {
+        if (u == null || !TIER_HTTP.matcher(u).find()) return false;
+        String p = u.split("[?#]")[0].toLowerCase(Locale.ROOT);
+        if (p.endsWith(".m3u8")) return true;
+        String bn = p.substring(p.lastIndexOf('/') + 1);
+        return TIER_TXT_NAME.matcher(bn).matches();
+    }
+
+    private static int tierHeightOf(String lb) {
+        String s = lb == null ? "" : lb;
+        Matcher m = TIER_HEIGHT_P.matcher(s);
+        if (m.find()) return Integer.parseInt(m.group(1));
+        m = TIER_HEIGHT_X.matcher(s);
+        if (m.find()) return Math.min(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)));
+        m = TIER_HEIGHT_K.matcher(s);
+        if (m.find()) {
+            int k = Integer.parseInt(m.group(1));
+            return k == 8 ? 4320 : k == 4 ? 2160 : 1440;
+        }
+        if (s.trim().matches("[0-9]{3,4}")) {
+            int n = Integer.parseInt(s.trim());
+            if (n >= 144 && n <= 4320) return n;
+        }
+        String w = s.toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "");
+        if (w.equals("uhd") || w.equals("ultrahd")) return 2160;
+        if (w.equals("fhd") || w.equals("fullhd")) return 1080;
+        if (w.equals("hd")) return 720;
+        if (w.equals("sd")) return 480;
+        return 0;
+    }
+
+    private static String tierGroupOf(String lb) {
+        String s = (lb == null ? "" : lb).toLowerCase(Locale.ROOT).trim();
+        if (s.matches("[0-9]{3,4}")) return "";
+        s = TIER_GRP_X.matcher(s).replaceAll("");
+        s = TIER_GRP_P.matcher(s).replaceAll("");
+        s = TIER_GRP_BPS.matcher(s).replaceAll("");
+        s = TIER_GRP_K.matcher(s).replaceAll("");
+        s = TIER_GRP_WORD.matcher(s).replaceAll("");
+        s = TIER_GRP_CN.matcher(s).replaceAll("");
+        return TIER_GRP_KEEP.matcher(s).replaceAll("");
+    }
+
+    private static String tierIdentOf(String v) {
+        return tierGroupOf(v);
+    }
+
     /** 截断后必须取全的形态：JSON 解包体、主清单形（STREAM/MEDIA 行）、
      * ENDLIST 已在截断头部内（异常形，界后可能藏 MEDIA/STREAM）、形态未明
      * （头部只有清单头）；纯媒体形（EXTINF 行、无 STREAM/MEDIA/ENDLIST）不取全。 */
@@ -1134,6 +1760,14 @@ public final class PushMultiRes {
     }
 
     private static Fetched fetchOnce(String url, Map<String, String> headers, long timeoutMs, boolean useRange, boolean complete) {
+        return fetchOnce(url, headers, timeoutMs, useRange, complete, true);
+    }
+
+    private static Fetched fetchOnce(String url, Map<String, String> headers, long timeoutMs, boolean useRange, boolean complete, boolean followRedirects) {
+        return fetchOnce(url, headers, timeoutMs, useRange, complete, followRedirects, 0);
+    }
+
+    private static Fetched fetchOnce(String url, Map<String, String> headers, long timeoutMs, boolean useRange, boolean complete, boolean followRedirects, int byteCap) {
         try {
             Request.Builder rb = new Request.Builder().url(url);
             boolean hasLang = false, hasAccept = false;
@@ -1147,7 +1781,15 @@ public final class PushMultiRes {
             if (!hasLang) rb.header("Accept-Language", acceptLanguage());
             if (!hasAccept) rb.header("Accept", "application/vnd.apple.mpegurl,application/x-mpegURL,*/*;q=0.8");
             if (useRange) rb.header("Range", "bytes=0-" + (FETCH_HEAD_BYTES - 1));
-            try (Response res = OkHttp.client(timeoutMs).newCall(rb.build()).execute()) {
+            // 独立审计 P1-1：共享 client 挂 ProxyRedirectInterceptor 自动跟重定向
+            // （只看 followSslRedirects），newBuilder 关 followRedirects 架空手动
+            // 循环——必须用 OkHttp.noRedirect（摘拦截器）手动循环才看得到 3xx。
+            // P1-3：callTimeout 给整次调用总时限，慢滴响应不再无限拖（readTimeout
+            // 只是单次读空闲超时）。
+            okhttp3.OkHttpClient client = (followRedirects ? OkHttp.client(timeoutMs)
+                    : OkHttp.noRedirect(timeoutMs)).newBuilder()
+                    .callTimeout(Math.max(300, timeoutMs), TimeUnit.MILLISECONDS).build();
+            try (Response res = client.newCall(rb.build()).execute()) {
                 ResponseBody body = res.body();
                 String text = "";
                 boolean truncated = false;
@@ -1159,9 +1801,15 @@ public final class PushMultiRes {
                     int n;
                     boolean stopped = false;
                     boolean headChecked = false;
+                    long readDeadline = System.currentTimeMillis() + Math.max(300, timeoutMs);
                     while ((n = in.read(buf)) > 0) {
+                        if (System.currentTimeMillis() > readDeadline) {
+                            truncated = true;
+                            stopped = true;
+                            break;
+                        }
                         bos.write(buf, 0, n);
-                        if (bos.size() >= FULL_MAX_BYTES) {
+                        if (bos.size() >= (byteCap > 0 ? byteCap : FULL_MAX_BYTES)) {
                             truncated = true;
                             capped = true;
                             stopped = true;
@@ -1205,6 +1853,8 @@ public final class PushMultiRes {
                     if (truncated && isPlaylistText(text)) text = dropPartialLastLine(text);
                 }
                 Fetched out = new Fetched(res.code(), text, res.request().url().toString());
+                String loc = res.header("Location");
+                out.location = loc == null ? "" : loc;
                 out.truncated = truncated;
                 out.capped = capped;
                 return out;
