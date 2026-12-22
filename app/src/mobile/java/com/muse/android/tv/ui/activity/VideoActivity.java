@@ -281,6 +281,68 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         return ref == null ? null : BROWSER_LINES_STASH.get(ref);
     }
 
+    /** 加密清单 stash（终审 G）：data URI 本体只进进程内暂存，Intent/集表
+     * 只带 musemf: 引用；首分片+key+map 锚、pageUrl 与清单全部接收方
+     * host/scheme 随引用保存作 cookie 头判定/重解入口。最多留最近 8 份，
+     * 30 分钟过期失效走重解析。 */
+    private static final java.util.Map<String, String[]> MANIFEST_STASH =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, String[]>() {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, String[]> eldest) {
+                    return size() > 8;
+                }
+            });
+
+    public static String stashManifest(String dataUri, String segUrl, String keyUrl,
+                                       String mapUrl, String pageUrl, String hosts) {
+        if (dataUri == null || dataUri.isEmpty() || dataUri.length() > 900000) return "";
+        String ref = Long.toString(System.nanoTime());
+        MANIFEST_STASH.put(ref, new String[]{dataUri,
+                segUrl == null ? "" : segUrl, keyUrl == null ? "" : keyUrl,
+                mapUrl == null ? "" : mapUrl, pageUrl == null ? "" : pageUrl,
+                String.valueOf(System.currentTimeMillis()),
+                hosts == null ? "" : hosts});
+        return "musemf:" + ref;
+    }
+
+    /** WPA 按 musemf 引用读 stash 锚（副本），失效/过期返回 null。 */
+    public static String[] manifestStashAnchors(String url) {
+        String[] entry = manifestStashEntry(url);
+        return entry == null ? null : entry.clone();
+    }
+
+    private static String[] manifestStashEntry(String url) {
+        if (url == null || !url.startsWith("musemf:")) return null;
+        String[] entry = MANIFEST_STASH.get(url.substring(7));
+        if (entry == null) return null;
+        long at = 0;
+        try { at = entry.length > 5 ? Long.parseLong(entry[5]) : 0; } catch (Throwable ignored) {}
+        if (at > 0 && System.currentTimeMillis() - at > 30 * 60 * 1000L) {
+            MANIFEST_STASH.remove(url.substring(7));
+            return null;
+        }
+        return entry;
+    }
+
+    /** musemf 失效/过期按空 url 处理（进 musepnl/页面重解）；有效时补 pageUrl。 */
+    private static boolean normalizeManifestEpisode(Episode episode) {
+        try {
+            String url = episode.getUrl();
+            if (url == null || !url.startsWith("musemf:")) return false;
+            String[] entry = manifestStashEntry(url);
+            if (entry == null) {
+                episode.setUrl("");
+                return false;
+            }
+            if (TextUtils.isEmpty(episode.getPageUrl())
+                    && entry.length > 4 && !entry[4].isEmpty()) {
+                episode.setPageUrl(entry[4]);
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
     /** push v1：再带探针抓到的页面海报（browserPic）——落地时写进 VOD，历史记录不再全是占位图。 */
     public static void startWithHeaders(Activity activity, String url, Map<String, String> headers, String title, String flag, String episode, String episodesJson, String pageUrl, String linesJson, String pic) {
         Intent intent = new Intent(activity, VideoActivity.class);
@@ -1674,6 +1736,15 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     @Override
     public void startPlayback(Result result, boolean useParse, long startPositionMs, MediaMetadata metadata) {
         String url = result.getUrl().v();
+        // 加密清单 stash 引用只在起播落地展开为 data URI（Intent/集表不带本体）；
+        // stash 已失效（进程重启/历史重进）时保持引用，报错恢复走重解析。
+        String mfRef = url;
+        String[] mfEntry = manifestStashEntry(url);
+        String mfSegAnchor = mfEntry != null && mfEntry.length > 1 ? mfEntry[1] : "";
+        if (mfEntry != null && mfEntry.length > 0 && !mfEntry[0].isEmpty()) {
+            result.setUrl(mfEntry[0]);
+            url = mfEntry[0];
+        }
         if (url != null && url.startsWith("novel://")) {
             startNovelReader(url);
             return;
@@ -1699,9 +1770,12 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         mWebSniffPage = null;
         // youzidj v3：推送落地现取 cookie——WPA 头若在 grant 种下前捕获/为空，
         // 落地时刻 jar 已有凭证时在此补齐（账号+grant 两 cookie 须同带）。
-        if (SiteApi.PUSH.equals(getKey()) && url != null && url.startsWith("http")) {
-            Map<String, String> landed = withFreshWebCookie(result.getHeader(), url,
-                    getIntent().getStringExtra("browserPage"));
+        if (SiteApi.PUSH.equals(getKey()) && url != null && (url.startsWith("http") || url.startsWith("data:") || url.startsWith("musemf:"))) {
+            String mfPage = getIntent().getStringExtra("browserPage");
+            if (TextUtils.isEmpty(mfPage) && mfEntry != null && mfEntry.length > 4) mfPage = mfEntry[4];
+            Map<String, String> landed = withFreshWebCookie(result.getHeader(),
+                    mfRef != null && mfRef.startsWith("musemf:") ? mfRef : url,
+                    mfPage);
             if (!landed.isEmpty()) result.setHeader(landed);
             com.github.catvod.crawler.DebugLogStore.add(com.github.catvod.crawler.diagnostics.LogCategory.PLAY,
                     "Video", "youzidj v4 落地头 cookie 名=" + webCookieNames(landed.get("Cookie")) , false);
@@ -1750,11 +1824,12 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         boolean webMultiRes = getSite().isWebSource() && !useParse && !result.needParse();
         if ((webMultiRes || (SiteApi.PUSH.equals(getKey()) && getIntent().hasExtra("browserPage"))) && url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
             showProgress();
-            PushMultiRes.upgrade(url, result.getHeader(), upgraded -> {
+            final String pushUrl = url;
+            PushMultiRes.upgrade(pushUrl, result.getHeader(), upgraded -> {
                 if (isHostFinishing() || seq != mWebResolveSeq) return;
                 // 2026-11-30 A（麦田 NB 推送第一集）：推送地址已失效（取回都是 2xx 非清单，限时地址被浏览器用过/过期）→
                 // 不交失效地址，改用该集播放页现解（HttpEpisodeResolver，NB 走 art.php 只取一次存本机）；现解失败照原地址起播。
-                String stalePage = SiteApi.PUSH.equals(getKey()) ? pushStalePage(url) : null;
+                String stalePage = SiteApi.PUSH.equals(getKey()) ? pushStalePage(pushUrl) : null;
                 if (stalePage != null) {
                     PushMultiRes.note("推送落地：地址已失效，按播放页现解 " + stalePage);
                     HttpEpisodeResolver.resolveFresh(this, stalePage, getIntent().getStringExtra("browserOrigin"), getIntent().getStringExtra("browserVid"), new HttpEpisodeResolver.Callback() {
@@ -1791,20 +1866,20 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                                 @Override
                                 public void onFailed() {
                                     if (isHostFinishing() || seq != mWebResolveSeq) return;
-                                    applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                                    applyPushHeaders(result, PushMultiRes.chosenHeaders(pushUrl));
                                     startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                                 }
                             });
                             if (!requested) {
-                                applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                                applyPushHeaders(result, PushMultiRes.chosenHeaders(pushUrl));
                                 startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
                             }
                         }
                     });
                     return;
                 }
-                if (!TextUtils.isEmpty(upgraded) && !upgraded.equals(url)) result.setUrl(upgraded);
-                applyPushHeaders(result, PushMultiRes.chosenHeaders(url));
+                if (!TextUtils.isEmpty(upgraded) && !upgraded.equals(pushUrl)) result.setUrl(upgraded);
+                applyPushHeaders(result, PushMultiRes.chosenHeaders(pushUrl));
                 startPlayer(getHistoryKey(), result, useParse, getSite().getTimeout(), startPositionMs, metadata); ensurePushAutoPlay(seq);
             });
             return;
@@ -1847,7 +1922,88 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         Map<String, String> out = new LinkedHashMap<>();
         if (headers != null) out.putAll(headers);
         try {
-            if (TextUtils.isEmpty(stream)) return out;
+            if (TextUtils.isEmpty(stream)) {
+                Iterator<Map.Entry<String, String>> ait = out.entrySet().iterator();
+                while (ait.hasNext()) {
+                    Map.Entry<String, String> e = ait.next();
+                    if (e.getKey() != null && e.getKey().equalsIgnoreCase("Authorization"))
+                        ait.remove();
+                }
+                return out;
+            }
+            // 加密清单交付（data:/musemf:）：cookie 按清单全部接收方 host/scheme
+            // 判——页锚与 primary/key/map 锚 cookie 均须对每接收方严格同站且
+            // 不降级才合并（含旧 cookie），接收方未知/无锚可验不带；
+            // Authorization 仅全部接收方与页严格同站且不降级才保留，否则剥
+            // （终审 G + v5 P1-2）。
+            if (stream.startsWith("data:") || stream.startsWith("musemf:")) {
+                String[] mfEntry = manifestStashEntry(stream);
+                String oldCk = null;
+                String mfAuth = null;
+                Iterator<Map.Entry<String, String>> oit = out.entrySet().iterator();
+                while (oit.hasNext()) {
+                    Map.Entry<String, String> e = oit.next();
+                    if (e.getKey() != null && e.getKey().equalsIgnoreCase("Cookie")) {
+                        oldCk = e.getValue();
+                        oit.remove();
+                    } else if (e.getKey() != null
+                            && e.getKey().equalsIgnoreCase("Authorization")) {
+                        mfAuth = e.getValue();
+                        oit.remove();
+                    }
+                }
+                if (mfEntry == null) return out;
+                String hostsStr = mfEntry.length > 6 ? mfEntry[6] : "";
+                if (hostsStr == null || hostsStr.isEmpty() || "*".equals(hostsStr)) return out;
+                String[] recipients = hostsStr.split(",");
+                boolean anyHttp = false;
+                for (String rec : recipients) if (rec.startsWith("http://")) anyHttp = true;
+                String primary = "";
+                for (int ai = 1; ai <= 3 && ai < mfEntry.length; ai++) {
+                    if (mfEntry[ai] != null && mfEntry[ai].startsWith("http")) { primary = mfEntry[ai]; break; }
+                }
+                if (primary.isEmpty()) return out;
+                String fresh = null;
+                String pageForCk = mfEntry.length > 4 && !mfEntry[4].isEmpty()
+                        ? mfEntry[4] : page;
+                boolean pageSafe = false;
+                if (!TextUtils.isEmpty(pageForCk)) {
+                    String pageHost = Uri.parse(pageForCk).getHost();
+                    pageSafe = !(pageForCk.regionMatches(true, 0, "https://", 0, 8) && anyHttp);
+                    if (pageSafe) {
+                        for (String rec : recipients) {
+                            String rh = Uri.parse(rec).getHost();
+                            if (!strictWebCookieSite(pageHost, rh)) { pageSafe = false; break; }
+                        }
+                    }
+                    if (pageSafe) {
+                        String pageCk = webCookieAncestors(pageForCk);
+                        if (!TextUtils.isEmpty(pageCk)) fresh = mergeWebCookieStrings(pageCk, fresh);
+                        if (!TextUtils.isEmpty(oldCk)) fresh = mergeWebCookieStrings(oldCk, fresh);
+                    }
+                }
+                if (pageSafe && !TextUtils.isEmpty(mfAuth))
+                    out.put("Authorization", mfAuth);
+                // primary/key/map 锚：对每个接收方严格同站 + 不降级才合并。
+                for (int ai = 1; ai <= 3 && ai < mfEntry.length; ai++) {
+                    String anchor = mfEntry[ai];
+                    if (anchor == null || !anchor.startsWith("http")) continue;
+                    if (anchor.regionMatches(true, 0, "https://", 0, 8) && anyHttp) continue;
+                    String ah = Uri.parse(anchor).getHost();
+                    boolean anchorSafe = true;
+                    for (String rec : recipients) {
+                        if (!strictWebCookieSite(ah, Uri.parse(rec).getHost())) {
+                            anchorSafe = false;
+                            break;
+                        }
+                    }
+                    if (!anchorSafe) continue;
+                    String ack = webCookieAncestors(anchor);
+                    if (!TextUtils.isEmpty(ack)) fresh = mergeWebCookieStrings(fresh, ack);
+                }
+                if (!TextUtils.isEmpty(fresh)) out.put("Cookie", fresh);
+                return out;
+            }
             String streamCk = webCookieAncestors(stream);
             String pageCk = TextUtils.isEmpty(page) ? null : webCookieAncestors(page);
             String sh = Uri.parse(stream).getHost();
@@ -1857,6 +2013,15 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
             boolean downgrade = page != null && page.regionMatches(true, 0, "https://", 0, 8)
                     && stream.regionMatches(true, 0, "http://", 0, 7);
             boolean related = !downgrade && strictWebCookieSite(sh, ph);
+            // Authorization 仅目标与页严格同站且不降级才保留，否则剥。
+            if (!related) {
+                Iterator<Map.Entry<String, String>> ait = out.entrySet().iterator();
+                while (ait.hasNext()) {
+                    Map.Entry<String, String> e = ait.next();
+                    if (e.getKey() != null && e.getKey().equalsIgnoreCase("Authorization"))
+                        ait.remove();
+                }
+            }
             String fresh = related && !TextUtils.isEmpty(pageCk)
                     ? mergeWebCookieStrings(pageCk, streamCk) : streamCk;
             // youzidj v9 P1-3：旧 Cookie 一律剥离，只带严门合并结果（跨站/异租户不外送页面登录态；
@@ -1989,9 +2154,18 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     // ===== push v2：浏览器转播放落地（多线表 + HTTP 集解析）=====
 
     /** push v2：浏览器待解析集（url 为空、pageUrl 为播放页地址）——走纯 HTTP 解析器取直链，解析成功后把直链写回该集并续播。 */
+    /** 加密清单类（只能浏览器播放）与普通解析失败分开提示，不报空地址。 */
+    private void showResolveFailed(Episode episode) {
+        if (WebPlayActivity.consumeBrowserOnly(episode.getPageUrl(), episode.getBrowserEpId()))
+            Notify.show("此线路为加密清单，只能在浏览器内播放，请换其他线路");
+        else
+            Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+    }
+
     @Override
     public boolean resolveWebEpisode(Flag flag, Episode episode) {
         if (episode == null) return false;
+        normalizeManifestEpisode(episode);
         // bika 切集 v7：封口只认 pageUrl 本身直链（旧表）——清 pageUrl 后直放本集直链；
         // 集 url 直链但 pageUrl 是播放页（gz360/MacCMS/kankanya/KVS）不封口，原路重解析。
         String directStream = pageDirectBrowserStream(episode);
@@ -2027,7 +2201,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                     mBrowserResolveCallback = null;
                     hideProgress();
                     if (isHostFinishing() || !episode.isSelected()) return;
-                    Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                    showResolveFailed(episode);
                 }
             };
             mBrowserResolveCallback = cb;
@@ -2035,7 +2209,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
             // 浏览器已关（后台栈里无 WebPlayActivity 实例）：直接回落现有失败提示，不走 HTTP 解析。
             mBrowserResolveCallback = null;
             hideProgress();
-            Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+            showResolveFailed(episode);
             return true;
         }
         showProgress();
@@ -2071,7 +2245,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                     if (isHostFinishing() || !episode.isSelected() || raceDone.get()) return;
                     if (httpFailed.get() && raceDone.compareAndSet(false, true)) {
                         hideProgress();
-                        Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                        showResolveFailed(episode);
                     }
                 }
             };
@@ -2105,7 +2279,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                     if (seedCb.get() != null && !browserFailed.get()) return;
                     if (raceDone.compareAndSet(false, true)) {
                         hideProgress();
-                        Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                        showResolveFailed(episode);
                     }
                     return;
                 }
@@ -2133,7 +2307,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                             mBrowserResolveCallback = null;
                             hideProgress();
                             if (isHostFinishing() || !episode.isSelected()) return;
-                            Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                            showResolveFailed(episode);
                         }
                     };
                     mBrowserResolveCallback = pageCb;
@@ -2141,7 +2315,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                     mBrowserResolveCallback = null;
                 }
                 hideProgress();
-                Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                showResolveFailed(episode);
             }
         });
         return true;
@@ -2151,6 +2325,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     @Override
     public boolean resolveWebEpisodeForErrorRecovery(Flag flag, Episode episode, String errorMsg) {
         if (episode == null) return false;
+        normalizeManifestEpisode(episode);
         // bika 切集 v7：旧表 pageUrl=直链 / 新表 pageUrl 空+集 url 直链，报错只重放本集直链
         // （站方 302 偶发失败可重试成功，控制器守卫一次）；pageUrl 是播放页时原路重解析。
         String directStream = errorRecoveryDirectStream(episode);
@@ -2159,6 +2334,28 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
             episode.setPageUrl("");
             hideProgress();
             mVod.selectEpisode(episode);
+            return true;
+        }
+        // gaze 类修：面板身份集报错恢复走后台浏览器按面板点集取新鲜流，不走 HTTP 解析器（同页地址解不出集）。
+        if (episode.getBrowserEpId() != null && episode.getBrowserEpId().startsWith("musepnl")) {
+            showProgress();
+            Notify.show(getString(R.string.browser_resolving_episode, episode.getName()));
+            boolean requested = WebPlayActivity.requestBrowserResolve(episode.getBrowserEpId(), new WebPlayActivity.BrowserResolveCallback() {
+                @Override public void onStream(String url, Map<String, String> headers) {
+                    hideProgress();
+                    if (isHostFinishing() || !episode.isSelected()) return;
+                    mWebEpHeaders = withFreshWebCookie(headers, url, episode.getPageUrl());
+                    episode.setUrl(url);
+                    mVod.selectEpisode(episode);
+                }
+                @Override public void onFailed() {
+                    hideProgress();
+                    if (isHostFinishing() || !episode.isSelected()) return;
+                    showResolveFailed(episode);
+                    mVod.playbackError(errorMsg);
+                }
+            });
+            if (!requested) { hideProgress(); return false; }
             return true;
         }
         if (TextUtils.isEmpty(episode.getPageUrl())) return false;
@@ -2193,13 +2390,13 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
                     public void onFailed() {
                         hideProgress();
                         if (isHostFinishing() || !episode.isSelected()) return;
-                        Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                        showResolveFailed(episode);
                         mVod.playbackError(errorMsg);
                     }
                 });
                 if (!requested) {
                     hideProgress();
-                    Notify.show(getString(R.string.browser_resolve_failed, episode.getName()));
+                    showResolveFailed(episode);
                     mVod.playbackError(errorMsg);
                 }
             }
@@ -2260,7 +2457,9 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         Flag flag = vod.getFlags().get(0);
         if (flag == null || flag.getEpisodes() == null || flag.getEpisodes().size() != 1) return;
         Episode ep = flag.getEpisodes().get(0);
-        if (ep == null || TextUtils.isEmpty(ep.getUrl()) || !ep.getUrl().startsWith("http")) return;
+        if (ep == null || TextUtils.isEmpty(ep.getUrl())
+                || !(ep.getUrl().startsWith("http") || ep.getUrl().startsWith("musemf:")
+                     || ep.getUrl().startsWith("data:"))) return;
         if (!TextUtils.isEmpty(ep.getPageUrl())) return;
         ep.setPageUrl(page);
     }
