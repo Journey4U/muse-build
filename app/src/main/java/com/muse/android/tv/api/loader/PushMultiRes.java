@@ -57,6 +57,25 @@ import okhttp3.ResponseBody;
  * 回 403 JSON，原判只认 2xx 非清单，失效地址直交播放器报 Manifest Malformed。口径收紧：
  * 只有全部尝试都 401/403 才判；混有 2xx 非清单维持原判（不判）；网络失败（-1）不判。
  * 风险：真 403 防盗链站会多走一次播放页现解，现解失败照原地址起播（既有回落），不播错集。
+ *
+ * getav 类站修（2026-12-21，通用不认站名）：各档独立地址的站（档位表在页面脚本、
+ * 每档是数百 KB 媒体清单）合成失败回落单档的修法——fetch 补 Accept-Language/Accept、
+ * Range 只取清单头 128KB 并读满头部（行锚定标签判定，媒体形不再 16KB 早停，hybrid
+ * 形在头部内必被看见）、截断按形态分流（JSON/主清单/ENDLIST 已在头部/形态未明回落
+ * 全量取上限 4MB，纯媒体形接受头部，截断未取全的主清单档剔除、decl 候选不用，不
+ * 静默降档/不绕 MEDIA abort；partial 206 须 Content-Range 证明完整才不算截断，
+ * evidenceEnough 先 JSON 后 ENDLIST）、Range 回 400/401/403/405/406/416/501 回落
+ * 普通取一次（凭证类普通取失败保留原码）、逐档 5xx/429/408/网络错重试一次（总等待
+ * 10s 有界）、2160 档 BANDWIDTH 估计抬到实测之上、日志记各档状态码。4k 档保留
+ * 可选、默认档仍 ≤1080（WPA d 标记），不改播放器全局选档。
+ *
+ * query 漂移身份放宽已撤回（2026-12-21）：曾放宽合成 contains 到同 host+path
+ * （query 签名漂移容忍），三轮审计收紧强身份段/弱形排除/挥发数值门后仍有整类
+ * 漏判（hd1080i/128kbps slug、分隔符日期挥发等），认形面追不完；且实测 getav
+ * t 参数两次抓取完全一致，漂移非必需。故合成 contains 恢复基线逐字相等，
+ * associates 恢复基线 suffix/urlset 原行为（youzidj v11 query 身份参数门），
+ * 探针/filterTierDefs 同步 exact。表内地址与推送地址只差 query 时不合成、
+ * 回落单档（安全方向，不播错集）。
  */
 public final class PushMultiRes {
 
@@ -66,8 +85,16 @@ public final class PushMultiRes {
 
     private static final String TAG = "PushMultiRes";
     private static final long TIMEOUT_MS = 5000;
-    private static final long SYNTH_WAIT_MS = 7000;
+    // getav 类站修（2026-12-21，通用不认站名）：合成总等待 7s→10s（逐档失败重试一次，
+    // 见 synthesize）；取清单试头合计仍 7s 不变（HEAD_WAIT_MS），不拖慢既有站起播。
+    private static final long SYNTH_WAIT_MS = 10000;
+    private static final long HEAD_WAIT_MS = 7000;
     private static final int MAX_BYTES = 512 * 1024;
+    // 清单只取头部证据：Range 请求前 128KB 并读满头部（审计 P1-2：媒体形 16KB
+    // 早停会漏看其后 MEDIA/STREAM 的 hybrid 形）；JSON/主清单/形态未明被截断时
+    // 回落全量取，上限 FULL_MAX_BYTES。证据完整性见 evidenceEnough/needsComplete。
+    private static final int FETCH_HEAD_BYTES = 131072;
+    private static final int FULL_MAX_BYTES = 4 * 1024 * 1024;
     private static final int MAX_DEFS = 6;
     private static final Pattern RES_DIR = Pattern.compile("(?i)^(\\d{3,4}p|\\d{3,4}x\\d{3,4}|\\d{3,4}p_\\d+k)$");
     private static final Pattern ATTR_BW = Pattern.compile("(?i)(?:^|,)BANDWIDTH=(\\d+)");
@@ -128,6 +155,11 @@ public final class PushMultiRes {
         final int code;
         final String text;
         final String finalUrl;
+        boolean rangeFallback; // Range 请求回 403/406/416 后已回落普通取（日志用）
+        int rangeFallbackCode;
+        boolean truncated; // 正文未读至 EOF/被截断（媒体形接受，主清单形不收/回落全量）
+        boolean truncatedFallback; // 截断后已回落全量取（日志用）
+        boolean capped; // 首取已触 FULL_MAX_BYTES 上限停读（不再二次全量取）
 
         Fetched(int code, String text, String finalUrl) {
             this.code = code;
@@ -136,7 +168,7 @@ public final class PushMultiRes {
         }
 
         boolean ok() {
-            return code >= 200 && code < 300 && text != null && text.trim().startsWith("#EXTM3U");
+            return code >= 200 && code < 300 && isPlaylistText(text);
         }
     }
 
@@ -267,7 +299,7 @@ public final class PushMultiRes {
         STALE.remove(url);
         if (sets != null && sets.size() >= 2) {
             // push v49/v33：候选头按序试取推送地址（就是原本这一次取清单），首个 2xx + #EXTM3U 的那套即选中头。
-            long deadline = System.currentTimeMillis() + SYNTH_WAIT_MS;
+            long deadline = System.currentTimeMillis() + HEAD_WAIT_MS;
             StringBuilder codes = new StringBuilder();
             Fetched got = null;
             Fetched firstBody = null; // bika v9 P1-1：多头全非清单时保留首个 2xx 正文供 JSON 解包
@@ -353,6 +385,12 @@ public final class PushMultiRes {
         for (String[] c : cands) {
             Fetched m = fetch(c[0], stripCrossHostCreds(headers, url, c[0]));
             if (!m.ok()) continue;
+            if (m.truncated && needsComplete(m)) {
+                // 复审 P1-2：候选主清单截断且全量回落未成——头部变体表可能不全
+                // （真变体/MEDIA 在界后），用它即静默降档/绕 abort，宁不用。
+                log("候选主清单（" + c[1] + "）截断未取全，不用");
+                continue;
+            }
             int n = countVariants(m.text);
             if (n < 2) continue;
             if (!associates(m.text, m.finalUrl, url)) {
@@ -506,6 +544,8 @@ public final class PushMultiRes {
 
     private static String synthesize(List<Def> defs, Map<String, String> headers) {
         final Fetched[] got = new Fetched[defs.size()];
+        final String[] codes = new String[defs.size()]; // 各档取回状态（日志定位用）
+        final long deadline = System.currentTimeMillis() + SYNTH_WAIT_MS;
         CountDownLatch latch = new CountDownLatch(defs.size());
         for (int i = 0; i < defs.size(); i++) {
             final int idx = i;
@@ -513,7 +553,22 @@ public final class PushMultiRes {
             try {
                 EXEC.execute(() -> {
                     try {
-                        got[idx] = fetch(u, headers);
+                        long left = deadline - System.currentTimeMillis();
+                        Fetched f = fetch(u, headers, Math.max(300, Math.min(TIMEOUT_MS, left)));
+                        codes[idx] = codeName(f);
+                        // getav 类站修：偶发 5xx/429/408/网络错/超时重试一次（其余 4xx
+                        // 是确定拒绝、2xx 非清单是形态问题，都不重试）；重试仍在 10s 总等待内，
+                        // 死档只剔除该档，≥2 档可用照常合成，不拖垮整表。
+                        if (retryable(f)) {
+                            try { Thread.sleep(250); } catch (InterruptedException ignored) { }
+                            left = deadline - System.currentTimeMillis();
+                            if (left > 800) {
+                                Fetched f2 = fetch(u, headers, Math.min(TIMEOUT_MS, left));
+                                codes[idx] = codes[idx] + "→" + codeName(f2);
+                                f = f2; // 首取已失败，重试结果为准（日志保留两次状态码）
+                            }
+                        }
+                        got[idx] = f;
                     } finally {
                         latch.countDown();
                     }
@@ -526,6 +581,13 @@ public final class PushMultiRes {
             latch.await(SYNTH_WAIT_MS, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ignored) {
         }
+        StringBuilder tierCodes = new StringBuilder();
+        for (int i = 0; i < defs.size(); i++) {
+            if (tierCodes.length() > 0) tierCodes.append('/');
+            int h = defs.get(i).height;
+            tierCodes.append(h > 0 ? h + "P" : "?").append(':')
+                    .append(codes[i] == null ? "超时未回" : codes[i]);
+        }
         List<Variant> vs = new ArrayList<>();
         java.util.Set<Integer> heights = new java.util.HashSet<>();
         int defHeight = 0;
@@ -535,10 +597,21 @@ public final class PushMultiRes {
             if (f == null || !f.ok()) continue;
             Variant v = toVariant(d, f);
             if (v == null) {
-                if (f.text.contains("#EXT-X-MEDIA:")) {
-                    log("站方子清单带独立音轨/字幕组，不合成，照原地址播放");
+                if (hasTagLine(f.text, "#EXT-X-MEDIA:")) {
+                    log("站方子清单带独立音轨/字幕组，不合成，照原地址播放；各档 " + tierCodes);
                     return null;
                 }
+                continue;
+            }
+            if (f.truncated && (hasTagLine(f.text, "#EXT-X-STREAM-INF:")
+                    || hasTagLine(f.text, "#EXT-X-MEDIA:")
+                    || hasTagLine(f.text, "#EXT-X-ENDLIST"))) {
+                // 审计 P1-3 + 复审 P1-2：主清单形档截断且全量回落未成——变体表
+                // 可能不全，收下头部变体是静默降档；ENDLIST 已在截断头部内出现
+                // 是异常形（合法媒体清单 ENDLIST 在 EOF，头部截断不应看见），
+                // 界后可能藏 MEDIA/STREAM，收下即绕 abort。宁剔该档
+                // （其余档 ≥2 照常合成）。
+                log("站方子清单主清单形截断未取全，剔除该档；各档 " + tierCodes);
                 continue;
             }
             int key = v.height > 0 ? v.height : -(i + 1);
@@ -547,7 +620,7 @@ public final class PushMultiRes {
             if (d.def) defHeight = v.height;
         }
         if (vs.size() < 2) {
-            log("站方多档可用不足 2 档（取回 " + vs.size() + " 档），照原地址播放");
+            log("站方多档可用不足 2 档（取回 " + vs.size() + " 档），照原地址播放；各档 " + tierCodes);
             return null;
         }
         final int dh = defHeight;
@@ -565,7 +638,7 @@ public final class PushMultiRes {
         }
         String path = PushMaster.put(sb.toString());
         String local = Server.get().getAddress(path);
-        log("已合成多画质主清单 " + vs.size() + " 档（" + names + "），站方默认档 " + (dh > 0 ? dh + "P" : "未标") + " 排第一");
+        log("已合成多画质主清单 " + vs.size() + " 档（" + names + "），站方默认档 " + (dh > 0 ? dh + "P" : "未标") + " 排第一；各档 " + tierCodes);
         return local;
     }
 
@@ -573,8 +646,8 @@ public final class PushMultiRes {
     private static Variant toVariant(Def d, Fetched f) {
         String text = f.text;
         String base = TextUtils.isEmpty(f.finalUrl) ? d.url : f.finalUrl;
-        if (text.contains("#EXT-X-STREAM-INF")) {
-            if (text.contains("#EXT-X-MEDIA:")) return null;
+        if (hasTagLine(text, "#EXT-X-STREAM-INF:")) {
+            if (hasTagLine(text, "#EXT-X-MEDIA:")) return null;
             String bestAttrs = null;
             String bestUri = null;
             long bestBw = -1;
@@ -607,7 +680,7 @@ public final class PushMultiRes {
             if (intOf(ATTR_RES, attrs, 2) <= 0 && h > 0) attrs = attrs + ",RESOLUTION=" + widthOf(h) + "x" + h;
             return new Variant(attrs, bestUri, h, d.def);
         }
-        if (text.contains("#EXTINF")) {
+        if (hasTagLine(text, "#EXTINF:")) {
             int h = d.height > 0 ? d.height : (int) longOf(FILE_HEIGHT, d.url);
             String attrs = "BANDWIDTH=" + estimateBw(d.url, h) + (h > 0 ? ",RESOLUTION=" + widthOf(h) + "x" + h : "");
             return new Variant(attrs, base, h, d.def);
@@ -618,7 +691,7 @@ public final class PushMultiRes {
     private static long estimateBw(String url, int h) {
         long k = longOf(FILE_KBPS, url);
         if (k > 0) return k * 1000;
-        if (h >= 2160) return 16000000;
+        if (h >= 2160) return 20000000; // 实测 2160p59.94 约 18.4Mbps，估计须不低于实测防 ABR 误选
         if (h >= 1440) return 9000000;
         if (h >= 1080) return 5000000;
         if (h >= 720) return 3000000;
@@ -658,8 +731,37 @@ public final class PushMultiRes {
     static int countVariants(String text) {
         if (text == null) return 0;
         int n = 0;
-        for (String l : text.split("\\r?\\n")) if (l.trim().startsWith("#EXT-X-STREAM-INF")) n++;
+        for (String l : text.split("\\r?\\n")) if (l.trim().startsWith("#EXT-X-STREAM-INF:")) n++;
         return n;
+    }
+
+    /** 行锚定标签判定：标签须在行首（容忍行首空白）；注释/属性值里出现的
+     * 标签子串（如 #EXT-X-SESSION-DATA:VALUE="#EXT-X-ENDLIST"）不算。 */
+    static boolean hasTagLine(String text, String tag) {
+        if (text == null) return false;
+        for (String raw : text.split("\\r?\\n")) {
+            String l = raw.trim();
+            if (!l.startsWith(tag)) continue;
+            if (tag.endsWith(":")) return true;
+            int n = tag.length();
+            if (l.length() == n) return true;
+            char c = l.charAt(n);
+            if (!Character.isLetterOrDigit(c) && c != '-') return true;
+        }
+        return false;
+    }
+
+    /** 首个非空行是 #EXTM3U 标签（容忍 BOM）才算清单，子串开头不算。 */
+    static boolean isPlaylistText(String text) {
+        if (text == null) return false;
+        String t = text.trim();
+        if (t.startsWith("\uFEFF")) t = t.substring(1).trim();
+        int nl = t.indexOf('\n');
+        String first = (nl >= 0 ? t.substring(0, nl) : t).trim();
+        if (first.equals("#EXTM3U")) return true;
+        if (!first.startsWith("#EXTM3U") || first.length() <= 7) return false;
+        char c = first.charAt(7);
+        return !Character.isLetterOrDigit(c) && c != '-';
     }
 
     /**
@@ -964,31 +1066,231 @@ public final class PushMultiRes {
         return fetch(url, headers, TIMEOUT_MS);
     }
 
+    /**
+     * getav 类站修 + 审计 P1-2/P1-3（2026-12-21，通用不认站名）：清单取回。
+     * ①补 Accept-Language（系统 Locale）/Accept 头（已有非空不覆盖，空值不算
+     * 已有、只发一份）；②Range bytes=0-131071 只取前 128KB 并读满头部——
+     * 媒体形也不早停，EXTINF 后跟 MEDIA/STREAM 的 hybrid 在头部内必被看见；
+     * 回 403/406/416（Range 被 WAF/源站拒绝）回落普通取一次；③截断按形态
+     * 分流：JSON/主清单/形态未明被截断回落全量取（上限 4MB，decl 大主清单
+     * associates、JSON 解包、真变体不在头部界后丢失），媒体形截断接受头部
+     * （合成只需认形态，档位地址本身交播放器），末行残行丢弃不留坏 URI。
+     * Range 只加在本次探针取回上，不进交播放器的选中头。
+     */
     private static Fetched fetch(String url, Map<String, String> headers, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + Math.max(300, timeoutMs);
+        Fetched f = fetchOnce(url, headers, timeoutMs, true, false);
+        // Range 被拒整类回落普通取一次：400/405/406/501（Range 不被接受/未实现）、
+        // 401/403（WAF 拦 Range 形）、416（范围不可满足）。
+        if (f.code == 416 || f.code == 403 || f.code == 406 || f.code == 401
+                || f.code == 400 || f.code == 405 || f.code == 501) {
+            long left = deadline - System.currentTimeMillis();
+            Fetched plain = fetchOnce(url, headers, Math.max(300, left), false, false);
+            plain.rangeFallback = true;
+            plain.rangeFallbackCode = f.code;
+            // 凭证类（401/403）：普通取成（2xx）或仍是凭证拒绝才以普通取为准，
+            // 普通取网络/5xx 失败保留原码（凭证判定不被瞬时失败洗掉）。
+            // 非凭证类：普通取有 HTTP 回应即以普通取为准（404/500 等是资源
+            // 本身状态，500 还能走合成重试）；网络失败保留原码。416 同此。
+            boolean auth = f.code == 401 || f.code == 403;
+            if (f.code == 416 || (plain.code >= 200 && plain.code < 300)
+                    || plain.code == 401 || plain.code == 403
+                    || (!auth && plain.code >= 0)) {
+                f = plain;
+            } else {
+                f.rangeFallback = true;
+                f.rangeFallbackCode = f.code;
+            }
+        }
+        // 首取已触 4MB 上限：再全量取也是同一上限白读一遍，不二次取，
+        // 截断标记保留，合成/decl 侧按截断未取全处理。
+        if (f.truncated && !f.capped && needsComplete(f)) {
+            long left = deadline - System.currentTimeMillis();
+            if (left > 300) {
+                Fetched full = fetchOnce(url, headers, left, false, true);
+                if (full.code >= 200 && full.code < 300) {
+                    full.truncatedFallback = true;
+                    full.rangeFallback = f.rangeFallback;
+                    full.rangeFallbackCode = f.rangeFallbackCode;
+                    f = full;
+                }
+            }
+        }
+        return f;
+    }
+
+    /** 截断后必须取全的形态：JSON 解包体、主清单形（STREAM/MEDIA 行）、
+     * ENDLIST 已在截断头部内（异常形，界后可能藏 MEDIA/STREAM）、形态未明
+     * （头部只有清单头）；纯媒体形（EXTINF 行、无 STREAM/MEDIA/ENDLIST）不取全。 */
+    static boolean needsComplete(Fetched f) {
+        if (f == null || f.code < 200 || f.code >= 300 || f.text == null) return false;
+        String t = f.text.trim();
+        if (t.startsWith("\uFEFF")) t = t.substring(1).trim();
+        if (t.startsWith("{") || t.startsWith("[")) return true;
+        if (!isPlaylistText(f.text)) return false;
+        if (hasTagLine(f.text, "#EXT-X-STREAM-INF:") || hasTagLine(f.text, "#EXT-X-MEDIA:")
+                || hasTagLine(f.text, "#EXT-X-ENDLIST")) return true;
+        return !hasTagLine(f.text, "#EXTINF:");
+    }
+
+    private static Fetched fetchOnce(String url, Map<String, String> headers, long timeoutMs, boolean useRange, boolean complete) {
         try {
             Request.Builder rb = new Request.Builder().url(url);
+            boolean hasLang = false, hasAccept = false;
             if (headers != null) for (Map.Entry<String, String> e : headers.entrySet()) {
-                if (!TextUtils.isEmpty(e.getKey()) && !TextUtils.isEmpty(e.getValue())) rb.header(e.getKey(), e.getValue());
+                if (TextUtils.isEmpty(e.getKey()) || TextUtils.isEmpty(e.getValue())) continue;
+                if (e.getKey().equalsIgnoreCase("Range")) continue; // 本次取回的 Range 由下面统一加
+                if (e.getKey().equalsIgnoreCase("Accept-Language")) hasLang = true;
+                if (e.getKey().equalsIgnoreCase("Accept")) hasAccept = true;
+                rb.header(e.getKey(), e.getValue());
             }
+            if (!hasLang) rb.header("Accept-Language", acceptLanguage());
+            if (!hasAccept) rb.header("Accept", "application/vnd.apple.mpegurl,application/x-mpegURL,*/*;q=0.8");
+            if (useRange) rb.header("Range", "bytes=0-" + (FETCH_HEAD_BYTES - 1));
             try (Response res = OkHttp.client(timeoutMs).newCall(rb.build()).execute()) {
                 ResponseBody body = res.body();
                 String text = "";
+                boolean truncated = false;
+                boolean capped = false;
                 if (body != null) {
                     InputStream in = body.byteStream();
                     ByteArrayOutputStream bos = new ByteArrayOutputStream();
                     byte[] buf = new byte[8192];
                     int n;
+                    boolean stopped = false;
+                    boolean headChecked = false;
                     while ((n = in.read(buf)) > 0) {
                         bos.write(buf, 0, n);
-                        if (bos.size() > MAX_BYTES) break;
+                        if (bos.size() >= FULL_MAX_BYTES) {
+                            truncated = true;
+                            capped = true;
+                            stopped = true;
+                            break;
+                        }
+                        if (!complete && bos.size() >= FETCH_HEAD_BYTES && !headChecked) {
+                            headChecked = true;
+                            String soFar = bos.toString(StandardCharsets.UTF_8.name());
+                            if (evidenceEnough(soFar, bos.size())) {
+                                // 复审 P1-2：停读未至 EOF 一律截断——ENDLIST
+                                // 靠前出现不证明完整（界后可藏 MEDIA/变体）。
+                                stopped = true;
+                                truncated = true;
+                                break;
+                            }
+                            // 证据不足（JSON/主清单/形态未明）：同流继续读到
+                            // EOF/全量上限（源站忽略 Range 时不重复取）；206
+                            // 头部流 EOF 后由 fetch 按截断回落全量取。
+                        }
+                    }
+                    if (!stopped) {
+                        // 读至响应 EOF：206 须 Content-Range 证明完整才不算截断
+                        // （total 未知、range-end 小于 total-1、start 非 0、
+                        // 无/坏 Content-Range 都是 partial）；200 以
+                        // Content-Length 大于实读为截断。
+                        if (res.code() == 206) {
+                            if (!contentRangeComplete(res.header("Content-Range"), bos.size())) {
+                                truncated = true;
+                            }
+                        } else {
+                            long cl = -1;
+                            try {
+                                String clh = res.header("Content-Length");
+                                if (clh != null) cl = Long.parseLong(clh.trim());
+                            } catch (Throwable ignored) {
+                            }
+                            if (cl > bos.size()) truncated = true;
+                        }
                     }
                     text = bos.toString(StandardCharsets.UTF_8.name());
+                    if (truncated && isPlaylistText(text)) text = dropPartialLastLine(text);
                 }
-                return new Fetched(res.code(), text, res.request().url().toString());
+                Fetched out = new Fetched(res.code(), text, res.request().url().toString());
+                out.truncated = truncated;
+                out.capped = capped;
+                return out;
             }
         } catch (Throwable e) {
             return new Fetched(-1, "", url);
         }
+    }
+
+    /** 206 是否被 Content-Range 证明为完整正文：bytes 0-(total-1)/total
+     * 且实读 ≥ total。total 未知（*）、range-end 小于请求终点且小于
+     * total-1、start 非 0、无/坏头都证明不了完整，按截断处理。 */
+    private static boolean contentRangeComplete(String cr, int size) {
+        if (cr == null) return false;
+        try {
+            String s = cr.trim().toLowerCase(Locale.ROOT);
+            if (!s.startsWith("bytes")) return false;
+            s = s.substring(5).trim();
+            int dash = s.indexOf('-');
+            int slash = s.lastIndexOf('/');
+            if (dash <= 0 || slash <= dash) return false;
+            long start = Long.parseLong(s.substring(0, dash).trim());
+            long end = Long.parseLong(s.substring(dash + 1, slash).trim());
+            String totalStr = s.substring(slash + 1).trim();
+            if (totalStr.equals("*")) return false;
+            long total = Long.parseLong(totalStr);
+            return start == 0 && total > 0 && end == total - 1 && size >= total;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** 截断清单末行残行丢弃：界上切断的 URI/属性行不留坏档。 */
+    private static String dropPartialLastLine(String text) {
+        if (text.endsWith("\n") || text.endsWith("\r")) return text;
+        int i = text.lastIndexOf('\n');
+        return i >= 0 ? text.substring(0, i + 1) : "";
+    }
+
+    /**
+     * 头部证据是否足够停读（行锚定，审计 P1-2）：
+     * - ENDLIST 行出现即完整（注释/SESSION-DATA 值里的子串不算）；
+     * - 未读满 128KB 头部不停（媒体形 16KB 早停已废：EXTINF 后跟
+     *   MEDIA/STREAM 的 hybrid 必须在头部内被看见）；
+     * - 读满头部后：媒体形（EXTINF 行、无 STREAM/MEDIA 行）停，截断接受；
+     *   非清单非 JSON（错误页）停；JSON/主清单形/hybrid/形态未明不停，
+     *   继续读全或由 fetch 回落全量取。
+     */
+    static boolean evidenceEnough(String text, int bytes) {
+        if (text == null) return false;
+        // 复审 P1-2：先 JSON 后 ENDLIST——JSON 字符串值里带 ENDLIST 行
+        // 不证明完整，JSON 必须读全/回落全量解包。
+        String t = text.trim();
+        if (t.startsWith("\uFEFF")) t = t.substring(1).trim();
+        if (t.startsWith("{") || t.startsWith("[")) return false;
+        if (hasTagLine(text, "#EXT-X-ENDLIST")) return true;
+        if (bytes < FETCH_HEAD_BYTES) return false;
+        if (!isPlaylistText(text)) return true;
+        if (hasTagLine(text, "#EXT-X-STREAM-INF:") || hasTagLine(text, "#EXT-X-MEDIA:")) return false;
+        return hasTagLine(text, "#EXTINF:");
+    }
+
+    /** 合成逐档重试口径：5xx/429/408/网络错/超时（code=-1）可重试；其余 4xx、2xx 非清单不重试。 */
+    static boolean retryable(Fetched f) {
+        return f != null && !f.ok() && (f.code < 0 || f.code == 429 || f.code == 408
+                || (f.code >= 500 && f.code < 600));
+    }
+
+    private static String codeName(Fetched f) {
+        if (f == null) return "无结果";
+        String s = f.code < 0 ? "失败" : String.valueOf(f.code);
+        if (f.code >= 200 && f.code < 300 && !f.ok()) s += "(非m3u8)";
+        if (f.rangeFallback) s += "(" + f.rangeFallbackCode + "回落)";
+        if (f.truncatedFallback) s += "(截断全量)";
+        if (f.truncated) s += "(截断)";
+        return s;
+    }
+
+    static String acceptLanguage() {
+        return acceptLanguageOf(Locale.getDefault());
+    }
+
+    static String acceptLanguageOf(Locale locale) {
+        String tag = locale == null ? "" : locale.toLanguageTag();
+        if (TextUtils.isEmpty(tag) || "und".equals(tag)) return "en-US,en;q=0.9";
+        return tag.toLowerCase(Locale.ROOT).startsWith("en") ? tag : tag + ",en;q=0.8";
     }
 
     private static String shortUrl(String url) {
