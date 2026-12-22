@@ -7314,53 +7314,6 @@ public class WebSpider extends Spider {
                     + "if(n++<10)setTimeout(t,1500);}setTimeout(t,800);})();";
 
     /**
-     * r266：parse=1 一律注入这段脚本 —— 站点播放器只有点过线路/集数后才去请求 m3u8。
-     * 旧逻辑在「请稍候」页上算出空脚本，什么都不点，于是嗅探永远抓不到地址，用户只能停在网页里。
-     */
-    private static final String AUTO_CLICK_ALL =
-            "(function(){var n=0;"
-                    + "function tap(e){try{e.click()}catch(x){}}"
-                    + "function run(){var i,els;"
-                    + "els=document.querySelectorAll('.play-btn,.btn-play,.playlist a,[class*=episode],[class*=number]');"
-                    + "for(i=0;i<els.length&&i<3;i++)tap(els[i]);"
-                    + "var all=document.querySelectorAll('a,button,li,span,div');"
-                    + "for(i=0;i<all.length&&i<600;i++){var t=(all[i].textContent||'').trim();"
-                    + "if(t==='第1集'||t==='第01集'||t==='第1話'||t==='播放'||t==='立即播放'){tap(all[i]);}}"
-                    + "var v=document.querySelector('video');if(v){try{v.play()}catch(x){}}"
-                    + "if(n++<8)setTimeout(run,1500);}"
-                    + "setTimeout(run,1200);})()";
-
-    /**
-     * r267：页面内主动回传脚本 —— 只靠网络嗅探抓不到（播放器可能走 iframe/blob/JS 拼地址），
-     * 这里点完线路/集数后，把 video.src、iframe 的 url 参数、页面里的 m3u8 用 sniff:// 发回原生侧。
-     */
-    private static final String PAGE_SNIFF =
-            "(function(){var n=0,sent=false;"
-                    + "function tap(e){try{e.click()}catch(x){}}"
-                    + "function send(u){if(sent)return;sent=true;try{new Image().src='sniff://'+encodeURIComponent(u)}catch(e){}}"
-                    + "function rep(m){try{new Image().src='sniff://'+encodeURIComponent('log:'+m)}catch(e){}}"
-                    + "function find(){var v=document.querySelector('video');if(v&&v.src&&v.src.indexOf('m3u8')>=0)return v.src;"
-                    + "var fs=document.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){var s=fs[i].src||'';var k=s.indexOf('url=');"
-                    + "if(k>0){try{var d=decodeURIComponent(s.substring(k+4).split('&')[0]);if(d.indexOf('m3u8')>=0||d.indexOf('.mp4')>=0)return d}catch(e){}}"
-                    + "if(s.indexOf('m3u8')>=0)return s}"
-                    + "var h=document.documentElement.innerHTML,mm='',k=h.indexOf('.m3u8');"
-                    + "while(k>0){var st=h.lastIndexOf('http',k);if(st>=0){var s=h.substring(st,k+5);"
-                    + "if(s.indexOf(' ')<0&&s.indexOf(String.fromCharCode(34))<0&&s.indexOf(String.fromCharCode(39))<0"
-                    + "&&s.indexOf(')')<0&&s.indexOf('(')<0&&s.indexOf('<')<0&&s.length<400){mm=s;break}}"
-                    + "k=h.indexOf('.m3u8',k+5);}"
-                    + "if(mm)return mm;"
-                    + "return ''}"
-                    + "function run(){var i,els=document.querySelectorAll('.play-btn,.btn-play,.playlist a,[class*=episode],[class*=number]');"
-                    + "for(i=0;i<els.length&&i<3;i++)tap(els[i]);"
-                    + "var all=document.querySelectorAll('a,button,li,span,div');"
-                    + "for(i=0;i<all.length&&i<600;i++){var t=(all[i].textContent||'').trim();"
-                    + "if(t==='第1集'||t==='第01集'||t==='第1話'||t==='播放'||t==='立即播放')tap(all[i]);}"
-                    + "var v=document.querySelector('video');if(v){try{v.play()}catch(x){}}"
-                    + "var u=find();if(u)send(u);else if(n%3===0)rep('round'+n+' video='+document.querySelectorAll('video').length+' iframe='+document.querySelectorAll('iframe').length);"
-                    + "if(n++<10&&!sent)setTimeout(run,1500);}"
-                    + "setTimeout(run,1200);})()";
-
-    /**
      * r270：包装页面自己的解密桥 window.IwasKing 与播放器 src()。
      * 该站点击集数后走 IwasKing(data, cb) → 内部 DimGive('8069',mid,key) → 解密 m3u8 → cb({src,type})；
      * 一旦图形验证没解锁，DimGive 返回字符串 "null"，回调永不触发（页面显示「播放源解析失败」）。
@@ -7543,7 +7496,7 @@ public class WebSpider extends Spider {
                     + "if(p&&!p.__gn){var os=p.src;p.src=function(s){try{send(typeof s==='string'?s:(s&&s.src))}catch(e){};"
                     + "return os.apply(this,arguments)};p.__gn=1;}}catch(e){}"
                     + "if(sent||++n>60)clearInterval(iv)},800);"
-                    + "})()";
+                    + "}catch(e){}})()";
     /**
      * r378：gaze 类站【页内播放模式】—— 站点已无任何明文地址（真浏览器 + 真机双重实证）：
      * <ul>
@@ -7584,10 +7537,10 @@ public class WebSpider extends Spider {
                     + "if(v&&v.readyState>=2){fs();"
                     + "if(!sent){sent=true;rep('页内播放已接管 ready='+v.readyState);"
                     + "try{new Image().src='sniff://pageplay'}catch(e){}}"
-                    + "clearInterval(iv);return}}"
+                    + "clearInterval(iv);return}"
                     + "}catch(e){}"
                     + "if(++n>120)clearInterval(iv)},1000);"
-                    + "})()";
+                    + "}catch(e){}})()";
 
 
     /** r334：gaze 类站判定 —— **必须同时看 URL，不能只看 HTML**。
