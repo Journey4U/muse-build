@@ -1920,6 +1920,104 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         start(activity, title, url, header, names, ids, position, key, flag, click, flags, host == null ? "" : host);
     }
 
+
+    // 切源清理（Liu 2026-12-22 定版）：切源 = 真浏览器关闭当前网站——清旧站历史/缓存/站点存储，
+    // 重新开新网站；当前（新选）源不受影响，同源重选不动。Cookie 不清（登录/年龄确认/CF 状态保留）。
+    private static final java.util.Set<String> sBrowserOrigins = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static volatile int sBrowserGen = 0;
+    private int mBrowserGen;
+    private boolean mHomeEntry;
+
+    private static String originOf(String url) {
+        try {
+            if (TextUtils.isEmpty(url)) return "";
+            Uri uri = Uri.parse(url);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (host == null || scheme == null) return "";
+            if (!"http".equals(scheme) && !"https".equals(scheme)) return "";
+            return uri.getPort() > 0 ? scheme + "://" + host + ":" + uri.getPort() : scheme + "://" + host;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void noteBrowserOrigin(String url) {
+        if (!mHomeEntry || mBrowserGen != sBrowserGen) return;
+        String origin = originOf(url);
+        if (!origin.isEmpty()) sBrowserOrigins.add(origin);
+    }
+
+    private static String hostOf(String origin) {
+        try {
+            String host = Uri.parse(origin).getHost();
+            if (host == null) return "";
+            return host.startsWith("www.") ? host.substring(4) : host;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * 用户在切源列表选中新源时调用（网页源/常规源都走）：只清切走的旧站，当前源不动。
+     * 同源重选直接返回；旧浏览器实例还活着（推送后留在播放器下层等）则停载、清历史、finish，
+     * 返回时不会再回到旧站页面。站点存储按旧 origin 逐个删（新源 origin 跳过）；
+     * HTTP 缓存无按站 API，只能整清——在新源尚未打开时清，新源随后全新加载，
+     * 与既有「换 host 进站清缓存」同口径；切常规源时同样整清，不让网页缓存只涨不落。
+     */
+    public static void onSourceSwitch(android.content.Context context, String oldKey, String newKey, String newHomeUrl) {
+        try {
+        String key = newKey == null ? "" : newKey;
+        if (!key.isEmpty() && key.equals(oldKey == null ? "" : oldKey)) return;
+        String newOrigin = originOf(newHomeUrl);
+        WebPlayActivity old = sLiveBrowser == null ? null : sLiveBrowser.get();
+        boolean clearedCache = false;
+        if (old != null && !old.isFinishing() && !old.isDestroyed()) {
+            old.noteBrowserOrigin(old.mAnchorUrl);
+            if (old.mBinding != null && old.mBinding.web != null) {
+                old.noteBrowserOrigin(old.mBinding.web.getUrl());
+                try { old.mBinding.web.stopLoading(); } catch (Throwable ignored) {}
+                try { old.mBinding.web.clearHistory(); } catch (Throwable ignored) {}
+                try { old.mBinding.web.clearCache(true); clearedCache = true; } catch (Throwable ignored) {}
+            }
+            old.finish();
+        }
+        sBrowserGen++;
+        if (!clearedCache && context != null) {
+            // 旧浏览器已关（顶栏切源先 finish）或切常规源时没有活实例：临时 WebView 整清 HTTP 缓存后销毁。
+            try {
+                WebView tmp = new WebView(context);
+                tmp.clearCache(true);
+                tmp.destroy();
+            } catch (Throwable ignored) {}
+        }
+        try {
+            android.webkit.WebStorage storage = android.webkit.WebStorage.getInstance();
+            String newHost = hostOf(newOrigin);
+            for (String origin : sBrowserOrigins) {
+                if (!hostOf(origin).equals(newHost)) storage.deleteOrigin(origin);
+            }
+        } catch (Throwable ignored) {}
+        sBrowserOrigins.clear();
+        // 新源进站时不要再整清一次（刚清过）；记下新 host，保住新源加载后的 CF/缓存状态。
+        try {
+            String host = TextUtils.isEmpty(newHomeUrl) ? "" : Uri.parse(newHomeUrl).getHost();
+            Setting.putLastWebHost(host == null ? "" : host);
+        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            // 清理失败不阻断切源主流程。
+        }
+    }
+
+    /** 顶栏「切源」：先关当前网站（停载+清历史）再回主页选源；点切源即关站，取消选源重进同源也是全新主页；缓存等真正选中新源时再清。 */
+    private void closeCurrentSite() {
+        if (mBinding == null || mBinding.web == null) return;
+        noteBrowserOrigin(mAnchorUrl);
+        noteBrowserOrigin(mBinding.web.getUrl());
+        try { mBinding.web.stopLoading(); } catch (Throwable ignored) {}
+        try { mBinding.web.clearHistory(); } catch (Throwable ignored) {}
+    }
+
     /**
      * 纯网页源进站主页（Liu 2026-11-23 方案 A）：主页入口专用——与上面 11 参 start 同路（jumpHost 按入口 host），
      * 只多带 homeEntry，顶栏才显示「切源」。蜘蛛源 VideoActivity 的网页播放入口不走这里，不显示切源。
@@ -1978,6 +2076,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         if (mTitle == null) mTitle = "";
         mKey = intent.getStringExtra("key");
         if (mKey == null) mKey = "";
+        mBrowserGen = sBrowserGen;
+        mHomeEntry = intent.getBooleanExtra("homeEntry", false);
         mFlag = intent.getStringExtra("flag");
         if (mFlag == null) mFlag = "";
         mClick = intent.getStringExtra("click");
@@ -2050,6 +2150,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         String url = intent.getStringExtra("url");
         if (!TextUtils.isEmpty(url)) {
             mAnchorUrl = url;
+            noteBrowserOrigin(url);
             if (UrlUtil.isWebUrl(url)) loadPage(url, mHeader);
             else {
                 Notify.show(R.string.web_load_fail);
@@ -2075,6 +2176,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         mBinding.episodes.setOnClickListener(view -> showEpisodes());
         // 纯网页源进站主页：顶栏「切源」chip（遥控器可聚焦）= 关浏览器回首页并打开切源对话框（Cookie 落盘照走 onPause）。
         mBinding.switchSite.setOnClickListener(view -> {
+            closeCurrentSite();
             HomeActivity.requestSiteDialog();
             finish();
         });
@@ -2535,6 +2637,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
+                noteBrowserOrigin(url);
                 if (url == null || url.equals("about:blank")) return;
                 mAdJumpLogN = 0;
                 // 批 A R1：记下新主文档主机的名单命中项（服务器重定向落地时主框拦截回调看不到最终主机，这里补记）。

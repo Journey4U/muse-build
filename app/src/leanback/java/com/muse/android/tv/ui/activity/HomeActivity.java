@@ -636,6 +636,8 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
 
     /** 原版 l(Site)：切源 + 分类重载事件 + 首页刷新。 */
     public void setSite(Site item) {
+        // 切源清理（Liu 2026-12-22）：网页源/常规源都清切走的旧站历史/缓存，当前源不动。
+        WebPlayActivity.onSourceSwitch(this, getHome() == null ? "" : getHome().getKey(), item == null ? "" : item.getKey(), item == null ? "" : VideoActivity.siteHomePageUrl(item));
         // 纯网页源进站主页：用户在切源列表里点选 = 一次新的选中，点纯网页源照样自动进站。
         resetWebAutoOpen();
         VodConfig.get().setHome(item);
