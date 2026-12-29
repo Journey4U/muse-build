@@ -5029,6 +5029,12 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             String targetLineName = "";
             int targetLineIdx = -1;
             int targetHits = 0; java.util.Set<Integer> targetHitLines = new java.util.HashSet<>();
+            // P1-2 byUrl 集名/线名只在全表 url 唯一时才取,id 命中优先:单线全集共用
+            // location.href 时 byUrl 首命中是第1集,取其名会把目标毒化成旧集 epSt 假 1。
+            boolean idHit = false; int urlHitsTotal = 0;
+            String idName = "", idLineName = "", idUrl = "", urlName = "", urlLineName = "";
+            int idLineIdx = -1, urlLineIdx = -1;
+            java.util.Map<String, Integer> storedUrlCounts = new java.util.HashMap<>();
             if (mPushProbeLines != null && !mPushProbeLines.isEmpty()) {
                 JSONArray lines = new JSONObject(mPushProbeLines).optJSONArray("lines");
                 if (lines != null) {
@@ -5039,19 +5045,38 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                         for (int j = 0; j < eps.length(); j++) {
                             JSONObject ep = eps.optJSONObject(j);
                             if (ep == null) continue;
+                            String epUrl = ep.optString("url");
+                            if (!epUrl.isEmpty()) storedUrlCounts.merge(epUrl, 1, Integer::sum);
                             boolean byId = epId != null && !epId.isEmpty() && epId.equals(ep.optString("id"));
-                            boolean byUrl = pnlParts == null && !targetUrl.isEmpty() && targetUrl.equals(ep.optString("url"));
-                            if (byId || byUrl) {
-                                if (byId) { targetHits++; targetHitLines.add(i); }
-                                if (targetName.isEmpty()) targetName = ep.optString("name");
-                                if (targetUrl.isEmpty()) targetUrl = ep.optString("url");
-                                targetLineIdx = i;
-                                targetLineName = lineObj.optString("name", "");
+                            boolean byUrl = pnlParts == null && drwParts == null && !targetUrl.isEmpty() && targetUrl.equals(epUrl); // 121 drw 同 pnl：共用 location.href 不作集身份
+                            if (byId) {
+                                targetHits++; targetHitLines.add(i); idHit = true;
+                                if (idName.isEmpty()) idName = ep.optString("name");
+                                if (idUrl.isEmpty()) idUrl = epUrl;
+                                idLineIdx = i; idLineName = lineObj.optString("name", "");
+                            }
+                            if (byUrl) {
+                                urlHitsTotal++;
+                                if (urlName.isEmpty()) urlName = ep.optString("name");
+                                urlLineIdx = i; urlLineName = lineObj.optString("name", "");
                             }
                         }
                     }
                 }
             }
+            // id 命中优先取集名/线名;无 id 时 byUrl 只在全表唯一才取,共用址(多集/多线同
+            // location.href)集名线名回落未知,宁 epSt=0 走强证据交付门,不冒充已切。
+            // drw/pnl 不回填共用 url;id 回填的 url 若在旧表共用,下面 storedUrlShared 排除强匹配。
+            if (idHit) {
+                if (targetName.isEmpty()) targetName = idName;
+                targetLineIdx = idLineIdx; targetLineName = idLineName;
+                if (targetUrl.isEmpty() && pnlParts == null && drwParts == null) targetUrl = idUrl;
+            } else if (urlHitsTotal == 1) {
+                if (targetName.isEmpty()) targetName = urlName;
+                targetLineIdx = urlLineIdx; targetLineName = urlLineName;
+            }
+            boolean storedUrlShared = !targetUrl.isEmpty()
+                    && storedUrlCounts.getOrDefault(targetUrl, 0) > 1;
             boolean targetAmbiguous = targetHitLines.size() > 1 && drwParts == null && pnlParts == null;
             if (targetAmbiguous) { targetLineIdx = -1; targetLineName = ""; }
             boolean identifiable = !targetUrl.isEmpty() || !targetName.isEmpty() || !targetNid.isEmpty();
@@ -5059,6 +5084,21 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             if (probe == null) return 0;
             String normTarget = resolveEpNameNorm(targetName);
             JSONArray lines = probe.optJSONArray("lines");
+            // 121 url 强匹配须全表唯一：共用 href 在探针表里多集同址，唯一性不成立不强匹配。
+            boolean urlShared = storedUrlShared;
+            if (!targetUrl.isEmpty() && lines != null) {
+                int urlHits = 0;
+                for (int i = 0; i < lines.length() && urlHits <= 1; i++) {
+                    JSONObject lo = lines.optJSONObject(i);
+                    JSONArray es = lo == null ? null : lo.optJSONArray("episodes");
+                    if (es == null) continue;
+                    for (int j = 0; j < es.length(); j++) {
+                        JSONObject e2 = es.optJSONObject(j);
+                        if (e2 != null && targetUrl.equals(e2.optString("url"))) urlHits++;
+                    }
+                }
+                urlShared = storedUrlShared || urlHits > 1; // 旧表共用不因探针表只露一集而变唯一
+            }
             boolean sawCur = false;
             int relWeak = 0, relMismatch = 0, relCur = 0;
             if (lines != null) {
@@ -5076,7 +5116,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
                         if (ep == null || ep.optInt("cur", 0) != 1) continue;
                         sawCur = true;
                         boolean strong = (epId != null && !epId.isEmpty() && epId.equals(ep.optString("id")))
-                                || (pnlParts == null && !targetUrl.isEmpty() && targetUrl.equals(ep.optString("url")));
+                                || (pnlParts == null && drwParts == null && !urlShared
+                                        && !targetUrl.isEmpty() && targetUrl.equals(ep.optString("url")));
                         if (!strong && targetNid.length() >= 3) {
                             String hay = ep.optString("id") + "/" + ep.optString("url");
                             for (String tok : hay.split("[^A-Za-z0-9_-]+")) if (tok.equals(targetNid)) { strong = true; break; }
@@ -5581,8 +5622,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     }
 
     private static String museNidClickJs(String nid, String name) {
-        String escNid = nid.replace("\\", "\\\\").replace("'", "\\'");
-        String escName = name.replace("\\", "\\\\").replace("'", "\\'");
+        String escNid = nid.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r");
+        String escName = name.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r");
         return "(function(){try{if(window.__museResolveMute){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{if(!window.__museMuteOrig)window.__museMuteOrig=new WeakMap();if(!window.__museMuteOrig.has(vs[i]))window.__museMuteOrig.set(vs[i],{m:vs[i].muted,v:vs[i].volume});vs[i].muted=true;vs[i].volume=0;}catch(e){}}}"
                 + "var nid='" + escNid + "',target='" + escName + "';function strip(t){var s=(t||'').trim();var re=/\\s*(?:最新|新|NEW|HOT|预告|VIP)\\s*$/i;var p=s;while(p&&re.test(p)){p=p.replace(re,'').trim();}return p;}function epNum(t){try{var s=strip(String(t||'').replace(/\\s+/g,''));var m=s.match(/^第?(\\d{1,4})[集话回期]?$/);if(m)return parseInt(m[1],10);m=s.match(/^第?([零〇一二三四五六七八九十百千两]+)[集话回期]?$/);if(!m)return -1;var cn=m[1];var dig={'零':0,'〇':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9};if(/^[一二三四五六七八九]{2,}$/.test(cn)){var ds='';for(var i=0;i<cn.length;i++)ds+=dig[cn.charAt(i)];return parseInt(ds,10);}var unit={'十':10,'百':100,'千':1000};var sec=0,num=-1,last=10000;for(var j=0;j<cn.length;j++){var ch=cn.charAt(j);if(dig[ch]!==undefined){if(num>0)return -1;num=dig[ch];}else{var u=unit[ch];if(!u||u>=last)return -1;last=u;sec+=(num<0?1:num)*u;num=-1;}}var total=sec+(num>0?num:0);return total<=9999?total:-1;}catch(e){return -1;}}"
                 + "function vis(el){try{return !!(el.getClientRects&&el.getClientRects().length);}catch(e){return false;}}"
@@ -7105,13 +7146,13 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
 
     /** seeding 点集 JS：与 startBrowserResolve 同分发（pnl/bare/btn/nid/data-id），
      * 返回 clicked/not-found/error/pending 同口径（电视不改 ok/missing 词）。 */
-    private static String seedClickJs(String epId) {
+    private String seedClickJs(String epId) {
         int bareEp = museBareEp(epId);
         String btnName = museBtnName(epId);
         String[] nidParts = museNidParts(epId);
         String[] pnlParts = musePnlParts(epId);
         String[] drwParts = museDrwParts(epId);
-        return drwParts != null ? museDrwClickJs(drwParts[0], drwParts[1])
+        return drwParts != null ? drwClickJs(drwParts[0], drwParts[1])
                 : pnlParts != null ? musePnlClickJs(pnlParts[0], pnlParts[1])
                 : nidParts != null && nidParts[1].matches("\\d{1,4}") ? museBareClickJs(Integer.parseInt(nidParts[1]))
                 : nidParts != null ? museNidClickJs(nidParts[0], nidParts[1])
@@ -8128,8 +8169,8 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     }
 
     private static String musePnlClickJs(String panelKey, String epName, boolean preserveClickAt) {
-        String pk = panelKey.replace("\\", "\\\\").replace("'", "\\'");
-        String en = epName.replace("\\", "\\\\").replace("'", "\\'");
+        String pk = panelKey.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r");
+        String en = epName.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r");
         return "(function(){try{var gen=(window.__musePnlGen=(window.__musePnlGen||0)+1);try{window.__musePnlClickState='';window.__museMfClickAt=" + (preserveClickAt ? "window.__museMfClickAt||0" : "0") + ";}catch(e){}if(window.__museResolveMute){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{if(!window.__museMuteOrig)window.__museMuteOrig=new WeakMap();if(!window.__museMuteOrig.has(vs[i]))window.__museMuteOrig.set(vs[i],{m:vs[i].muted,v:vs[i].volume});vs[i].muted=true;vs[i].volume=0;}catch(e){}}}"
             + "var pk='" + pk + "',en='" + en + "';"
             + "function clean(t){return String(t||'').replace(/\\s+/g,'').trim();}"
@@ -8316,28 +8357,347 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
     /** 118 抽屉点集：目标线卡片已当前（或药丸当前线=目标线）只点集钮，不点线卡
      * （seeding 不重载当前线）；待确认卡点一次切线后等集钮；卡不在 DOM 先点
      * 换源/药丸开抽屉再找；集钮按集网格组定位（同 bare 口径），找不到宁失败。 */
-    private static String museDrwClickJs(String lineName, String epName) {
-        String ln = lineName.replace("\\", "\\\\").replace("'", "\\'");
-        String en = epName.replace("\\", "\\\\").replace("'", "\\'");
-        return "(function(){try{var gen=(window.__musePnlGen=(window.__musePnlGen||0)+1);\ntry{window.__musePnlClickState='';}catch(e){}\nif(window.__museResolveMute){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{if(!window.__museMuteOrig)window.__museMuteOrig=new WeakMap();if(!window.__museMuteOrig.has(vs[i]))window.__museMuteOrig.set(vs[i],{m:vs[i].muted,v:vs[i].volume});vs[i].muted=true;vs[i].volume=0;}catch(e){}}}\nvar ln='" + ln
-            + "',en='" + en
-            + "';\nfunction clean(t){return String(t||'').replace(/\\s+/g,'').trim();}\nfunction tx(e){return String((e&&e.textContent)||'').replace(/\\s+/g,' ').trim();}\n/* 集名全类:第N集/N集/裸数/EPN/EN/第汉字集/汉字集/裸汉字,尾徽标(最新/NEW等)剥除 */\nfunction cnEpNum(cn){var dig={'零':0,'〇':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9};\nif(/^[一二三四五六七八九]{2,}$/.test(cn)){var ds='';for(var i=0;i<cn.length;i++)ds+=dig[cn.charAt(i)];return parseInt(ds,10);}\nvar unit={'十':10,'百':100,'千':1000};var sec=0,num=-1,last=10000;\nfor(var j=0;j<cn.length;j++){var ch=cn.charAt(j);\nif(dig[ch]!==undefined){if(num>0)return -1;num=dig[ch];}\nelse{var u=unit[ch];if(!u||u>=last)return -1;last=u;sec+=(num<0?1:num)*u;num=-1;}}\n"
-            + "var total=sec+(num>0?num:0);return total<=9999?total:-1;}\nfunction epNum(t){var s=clean(t);var p='';\nwhile(p!==s){p=s;s=s.replace(/(?:最新|新|预告|NEW|HOT|VIP)$/i,'');}\nvar m=s.match(/^第(\\d{1,4})[集话回期]$/)||s.match(/^(\\d{1,4})[集话回期]?$/)||s.match(/^EP?(\\d{1,4})$/i);\nif(m)return parseInt(m[1],10);\nm=s.match(/^第([零〇一二三四五六七八九十百千两]+)[集话回期]$/)||s.match(/^([零〇一二三四五六七八九十百千两]+)[集话回期]$/);\nif(m)return cnEpNum(m[1]);\nif(/^[零〇一二三四五六七八九十百千两]{1,4}$/.test(s))return cnEpNum(s);\nreturn -1;}\nfunction wantNum(t){var n=epNum(t);if(n>=0)return n;var s=clean(t);\nvar m=s.match(/第(\\d{1,4})[集话回期]/)||s.match(/EP(\\d{1,4})/i);\nif(m)return parseInt(m[1],10);\nm=s.match(/第([零〇一二三四五六七八九十百千两]+)[集话回期]/);\nreturn m?cnEpNum(m[1]):-1;}\n"
-            + "/* 线名含自动/手动/首推等状态词是真线名,不因词表拒绝;仅泛名/设置名整名拒绝 */\nfunction stripStatus(t){var s=String(t||'').replace(/^[\\s●•·▪▶►]+/,'').trim();\nvar m=s.match(/^(.+?)\\s*(当前|待确认|自动|手动)$/);if(!m)return null;\nif(/^(选集|剧集|线路|官方线路|普通线路|换源|选线|设置|清晰度|画质|倍速|音量|亮度|字幕|弹幕|自动|手动|当前|待确认|首推|推荐|精选|热门|广告|推广|自动播放|自动切换|智能切换)$/.test(m[1].trim()))return null;\nreturn{name:m[1].trim(),st:m[2]};}\nfunction settingLikeNm(nm){var s=String(nm||'').replace(/[\\s\\-—–·|/]/g,'');\nif(/^(?:\\d{3,4}P|4K|2K|8K)?(?:高清|超清|标清|流畅|原画|蓝光|智能|自动|HDR|杜比|臻彩)*(?:画质|清晰度)?$/i.test(s)\n&&/(?:高清|超清|标清|原画|蓝光|画质|清晰度|^\\d{3,4}P$|^[248]K$)/i.test(s))return true;\nif(/^(?:中文|英文|日文|韩文|繁体|简体|繁简|简繁|双语|内嵌|外挂|无|关闭|开启|中|英|日|韩|双)*字幕$/.test(s))return true;\n"
-            + "if(/^(?:中|英|日|韩|双|无)字$/.test(s))return true;\nif(/^(?:中文|英文|国语|粤语|普通话|英语|日语|韩语|原声|双语|多声道|5\\.1|7\\.1)*(?:音轨|配音|声道)$/.test(s))return true;\nif(/^\\d+(?:\\.\\d+)?(?:x|倍|倍速)$/i.test(s))return true;\nreturn false;}\nvar visMemo=[];\nfunction visStyle(el){for(var mi=0;mi<visMemo.length;mi++)if(visMemo[mi].el===el)return visMemo[mi].vis;\nvar vis=true;try{var n=el;while(n&&n!==document.body){if(n.hidden){vis=false;break;}\nif(n.getAttribute&&n.getAttribute('aria-hidden')==='true'){vis=false;break;}\nif(typeof getComputedStyle==='function'){var cs=getComputedStyle(n);\nif(cs&&(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse')){vis=false;break;}}\nn=n.parentElement;}}catch(e){vis=true;}\n"
-            + "visMemo.push({el:el,vis:vis});return vis;}\nfunction deepest(el,t){if(el.children)for(var i=0;i<el.children.length;i++)if(tx(el.children[i])===t)return false;return true;}\nfunction findCards(){var els=document.querySelectorAll('button,a,[role=\"button\"],li,div,span,p,label');var out=[];\nfor(var i=0;i<els.length&&i<6000;i++){var t=tx(els[i]);if(!t||t.length>36)continue;\nvar ss=stripStatus(t);if(!ss||ss.name!==ln)continue;\nif(ss.st!=='当前'&&ss.st!=='待确认')continue;\nif(!deepest(els[i],t))continue;out.push({el:els[i],st:ss.st,vis:visStyle(els[i])});}\nreturn out.filter(function(c){for(var j=0;j<out.length;j++)\nif(out[j]!==c&&c.el.contains&&c.el.contains(out[j].el))return false;return true;});}\n"
-            + "function pillCur(){var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li,p,label');\nvar vnames={},anames={};\nfor(var i=0;i<els.length&&i<5000;i++){var t=tx(els[i]);\nif(!t||t.length>36)continue;var ss=stripStatus(t);\nif(!ss||(ss.st!=='自动'&&ss.st!=='手动'))continue;\nif(!/^[●•·▪▶►]/.test(t)&&ss.name!==ln)continue;\nif(settingLikeNm(ss.name)&&ss.name!==ln)continue;\nif(!deepest(els[i],t))continue;\nanames[ss.name]=1;if(visStyle(els[i]))vnames[ss.name]=1;}\nif(vnames[ln])return true;\nif(Object.keys(vnames).length)return false;\nreturn !!anames[ln];}\nfunction findOpener(){var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li,p,label');\nvar fb=null,fbVis=null,hid=null;\n"
-            + "for(var i=0;i<els.length&&i<5000;i++){var t=tx(els[i]);if(!t||t.length>36)continue;\nif(!deepest(els[i],t))continue;\nif(/^(换源|选线|切换线路|选择线路|线路切换|换线路|选源|切换源|源切换)$/.test(t)){\nif(visStyle(els[i]))return els[i];if(!hid)hid=els[i];continue;}\nif(/^[●•·▪▶►]/.test(t)){var ss=stripStatus(t);\nif(ss&&(ss.st==='自动'||ss.st==='手动')&&!settingLikeNm(ss.name)){\nif(visStyle(els[i])){if(!fbVis)fbVis=els[i];}else if(!fb)fb=els[i];}}}\nreturn fbVis||hid||fb;}\n/* 集网格只点可见组:隐藏组(别线/旧面板)再近播放器也不点,宁等其变可见 */\nfunction findEp(){var want=wantNum(en);if(want<0)return null;\nvar els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li');var cands=[];\n"
-            + "for(var i=0;i<els.length&&i<6000;i++){var t=tx(els[i]);if(!t||t.length>14)continue;\nvar n=epNum(t);if(n<0)continue;\nif(els[i].children&&els[i].children.length&&els[i].tagName!=='BUTTON'&&els[i].tagName!=='A')continue;\ncands.push({el:els[i],n:n,par:els[i].parentElement,vis:visStyle(els[i])});}\nvar parCnt=[];\nfor(var j0=0;j0<cands.length;j0++){var pc=null;\nfor(var k0=0;k0<parCnt.length;k0++)if(parCnt[k0].par===cands[j0].par)pc=parCnt[k0];\nif(!pc){pc={par:cands[j0].par,c:0};parCnt.push(pc);}pc.c++;cands[j0].pc=pc;}\nvar groups=[];\nfunction regG(par,c){if(!par)return;var g=null;\nfor(var k=0;k<groups.length;k++)if(groups[k].par===par)g=groups[k];\nif(!g){g={par:par,items:[]};groups.push(g);}\n"
-            + "for(var q=0;q<g.items.length;q++)if(g.items[q].n===c.n)return;g.items.push(c);}\nfor(var j=0;j<cands.length;j++){regG(cands[j].par,cands[j]);\nif(cands[j].pc.c===1&&cands[j].par&&cands[j].par.parentElement)\nregG(cands[j].par.parentElement,cands[j]);}\nfunction pbDepth(el){var n=el;for(var d=0;d<8&&n&&n!==document.body;d++){\nif(n.querySelector&&n.querySelector('video'))return d;n=n.parentElement;}return 99;}\nvar best=null,bestPb=99,bestVis=-1;\nfor(var gi=0;gi<groups.length;gi++){var it=groups[gi].items;if(it.length<2)continue;\nvar seen={},dup=false,hasVis=false,visCnt=0;\nfor(var q=0;q<it.length;q++){if(seen[it[q].n]){dup=true;break;}seen[it[q].n]=1;\n"
-            + "if(it[q].vis){visCnt++;if(it[q].n===want)hasVis=true;}}\nif(dup||!hasVis)continue;var pb=pbDepth(groups[gi].par);\nif(!best||pb<bestPb||(pb===bestPb&&(visCnt>bestVis\n||(visCnt===bestVis&&it.length>best.items.length)))){\nbest=groups[gi];bestPb=pb;bestVis=visCnt;}}\nif(!best)return null;\nfor(var e2=0;e2<best.items.length;e2++)\nif(best.items[e2].n===want&&best.items[e2].vis)return best.items[e2].el;\nreturn null;}\nfunction diag(st){var d=st+'|ts='+Date.now();try{window.__musePnlClickState=d;}catch(e){}return d;}\nvar done=false,lineClicked=false,opened=false;\nfunction doEp(b){if(done||!b)return false;done=true;var cts=Date.now();\ntry{window.__museMfClickAt=cts;}catch(e){}\n"
-            + "try{b.click();try{window.__musePnlClickState='clicked|ts='+cts;}catch(e){}return true;}\ncatch(e){done=false;return false;}}\nfunction clickLine(c){if(lineClicked)return;lineClicked=true;\ntry{window.__museMfClickAt=Date.now();}catch(e){}\ntry{c.el.click();}catch(e){}}\n/* 可见状态优先:可见待确认>药丸/可见当前点集>隐藏当前点集;可见当前+可见\n   待确认同名=切换中歧义宁等;仅隐藏待确认先开抽屉,开后仍隐藏才兜底点卡 */\nfunction tryOnce(){visMemo=[];var cards=findCards();\nvar vcur=null,vpend=null,hcur=null,hpend=null;\nfor(var i=0;i<cards.length;i++){var c=cards[i];\nif(c.vis&&c.st==='当前'&&!vcur)vcur=c;\nelse if(c.vis&&c.st==='待确认'&&!vpend)vpend=c;\nelse if(!c.vis&&c.st==='当前'&&!hcur)hcur=c;\nelse if(!c.vis&&c.st==='待确认'&&!hpend)hpend=c;}\nif(window.__museDrwForceLine&&Date.now()-window.__museDrwForceLine<15000&&!lineClicked){if(vcur&&vpend)return null;if(vcur){window.__museDrwForceLine=0;clickLine(vcur);return null;}if(!opened){var fop=findOpener();if(fop){opened=true;try{fop.click();}catch(e){}return null;}}if(hcur){window.__museDrwForceLine=0;clickLine(hcur);return null;}window.__museDrwForceLine=0;}\nif(vcur&&vpend)return null;\n"
-            + "if(vpend){clickLine(vpend);return null;}\nif(vcur||pillCur()){var b=findEp();if(b)return doEp(b)?diag('clicked'):diag('error');return null;}\nif(hcur&&!hpend){var b2=findEp();if(b2)return doEp(b2)?diag('clicked'):diag('error');return null;}\nif(!opened){var op=findOpener();if(op){opened=true;try{op.click();}catch(e){}return null;}}\nif(hpend&&!hcur){clickLine(hpend);return null;}\nif(cards.length)return null;\nreturn 'not-found';}\nvar r0=tryOnce();if(r0&&r0!=='not-found')return r0;\nvar tries=0;var iv=setInterval(function(){if(gen!==window.__musePnlGen){clearInterval(iv);return;}\ntries++;var r=tryOnce();\nif(r&&r!=='not-found'){clearInterval(iv);return;}\n"
-            + "if(r==='not-found'&&tries>10){clearInterval(iv);diag('not-found');return;}\nif(tries>40){clearInterval(iv);diag('timeout');}},300);\nreturn diag('pending');}catch(e){try{window.__musePnlClickState='error|ts='+Date.now();}catch(e2){}return 'error';}})()";
+    /** 探针表目标线集数/最大集号(集网格绑线证据);同名多线不一致或查不到返回 0=未知,不猜。 */
+    private int[] drwEpExpect(String lineName) {
+        // 集表锚页与当前页 identity 不符(换片旧表)时集数证据作废,不误排除真网格。
+        try {
+            String cur = curWebUrl();
+            if (mPushLinesWebUrl != null && !mPushLinesWebUrl.isEmpty()
+                    && cur != null && !cur.isEmpty()
+                    && !pushPageIdentity(mPushLinesWebUrl).equals(pushPageIdentity(cur)))
+                return new int[]{0, 0};
+        } catch (Throwable ignored) {}
+        int cnt = 0, max = 0;
+        boolean found = false, conflict = false;
+        try {
+            JSONArray lines = new JSONObject(mPushProbeLines).optJSONArray("lines");
+            if (lines != null) for (int i = 0; i < lines.length(); i++) {
+                JSONObject lo = lines.optJSONObject(i);
+                if (lo == null || !lineName.equals(lo.optString("name", ""))) continue;
+                JSONArray eps = lo.optJSONArray("episodes");
+                int c = eps == null ? 0 : eps.length(), m = 0;
+                if (eps != null) for (int j = 0; j < eps.length(); j++) {
+                    JSONObject ep = eps.optJSONObject(j);
+                    String n = resolveEpNameNorm(ep == null ? "" : ep.optString("name", ""));
+                    java.util.regex.Matcher mm = java.util.regex.Pattern.compile("^第(\\d+)集$").matcher(n);
+                    if (mm.matches()) m = Math.max(m, Integer.parseInt(mm.group(1)));
+                }
+                if (!found) { found = true; cnt = c; max = m; }
+                else if (c != cnt || m != max) conflict = true;
+            }
+        } catch (Throwable ignored) {}
+        return conflict || !found ? new int[]{0, 0} : new int[]{cnt, max};
+    }
+
+    private String drwClickJs(String lineName, String epName) {
+        int[] ex = drwEpExpect(lineName);
+        return museDrwClickJs(lineName, epName, ex[0], ex[1]);
+    }
+
+    private static String museDrwClickJs(String lineName, String epName, int epCount, int epMax) {
+        // 线名/集名先折空白(换行等)再转义:JS 字符串字面量不被换行打断,卡面文本同口径折空白后可比。
+        String ln = lineName.replace('\u2028', ' ').replace('\u2029', ' ')
+                .replaceAll("\\s+", " ").trim().replace("\\", "\\\\").replace("'", "\\'");
+        String en = epName.replace('\u2028', ' ').replace('\u2029', ' ')
+                .replaceAll("\\s+", " ").trim().replace("\\", "\\\\").replace("'", "\\'");
+        return "(function(){try{var gen=(window.__musePnlGen=(window.__musePnlGen||0)+1);\n"
+            + "try{window.__musePnlClickState='';}catch(e){}\n"
+            + "if(window.__museResolveMute){var vs=document.querySelectorAll('video,audio');for(var i=0;i<vs.length;i++){try{if(!window.__museMuteOrig)window.__museMuteOrig=new WeakMap();if(!window.__museMuteOrig.has(vs[i]))window.__museMuteOrig.set(vs[i],{m:vs[i].muted,v:vs[i].volume});vs[i].muted=true;vs[i].volume=0;}catch(e){}}try{var fs=document.querySelectorAll('iframe');for(var fi=0;fi<fs.length;fi++){try{var fd=fs[fi].contentDocument;if(fd){var fv=fd.querySelectorAll('video,audio');for(var fj=0;fj<fv.length;fj++){try{if(!window.__museMuteOrig)window.__museMuteOrig=new WeakMap();if(!window.__museMuteOrig.has(fv[fj]))window.__museMuteOrig.set(fv[fj],{m:fv[fj].muted,v:fv[fj].volume});fv[fj].muted=true;fv[fj].volume=0;}catch(e){}}}}catch(e){}}}catch(e){}}\n"
+            + "var ln='" + ln + "',en='" + en + "',ec=" + epCount + ",em=" + epMax + ";\n"
+            + "function clean(t){return String(t||'').replace(/\\s+/g,'').trim();}\n"
+            + "function tx(e){return String((e&&e.textContent)||'').replace(/\\s+/g,' ').trim();}\n"
+            + "/* 集名全类:第N集/N集/裸数/EPN/EN/第汉字集/汉字集/裸汉字,尾徽标(最新/NEW等)剥除 */\n"
+            + "function cnEpNum(cn){var dig={'零':0,'〇':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9};\n"
+            + "if(/^[一二三四五六七八九]{2,}$/.test(cn)){var ds='';for(var i=0;i<cn.length;i++)ds+=dig[cn.charAt(i)];return parseInt(ds,10);}\n"
+            + "var unit={'十':10,'百':100,'千':1000};var sec=0,num=-1,last=10000;\n"
+            + "for(var j=0;j<cn.length;j++){var ch=cn.charAt(j);\n"
+            + "if(dig[ch]!==undefined){if(num>0)return -1;num=dig[ch];}\n"
+            + "else{var u=unit[ch];if(!u||u>=last)return -1;last=u;sec+=(num<0?1:num)*u;num=-1;}}\n"
+            + "var total=sec+(num>0?num:0);return total<=9999?total:-1;}\n"
+            + "function epNum(t){var s=clean(t);var p='';\n"
+            + "while(p!==s){p=s;s=s.replace(/(?:最新|新|预告|NEW|HOT|VIP|HD|更新|\\d{1,3}分钟|\\d{1,2}:\\d{2}(?::\\d{2})?|[·•\\[\\]【】|:：])$/i,'');}\n"
+            + "var m=s.match(/^第(\\d{1,4})[集话回期](?:\\d{1,2}:\\d{2}(?::\\d{2})?)?$/)||s.match(/^第(\\d{1,4})[集话回期]$/)||s.match(/^(\\d{1,4})[集话回期]?$/)||s.match(/^EP?(\\d{1,4})$/i);\n"
+            + "if(m)return parseInt(m[1],10);\n"
+            + "m=s.match(/^第([零〇一二三四五六七八九十百千两]+)[集话回期]$/)||s.match(/^([零〇一二三四五六七八九十百千两]+)[集话回期]$/);\n"
+            + "if(m)return cnEpNum(m[1]);\n"
+            + "if(/^[零〇一二三四五六七八九十百千两]{1,4}$/.test(s))return cnEpNum(s);\n"
+            + "return -1;}\n"
+            + "function wantNum(t){var n=epNum(t);if(n>=0)return n;var s=clean(t);\n"
+            + "var m=s.match(/第(\\d{1,4})[集话回期]/)||s.match(/EP(\\d{1,4})/i);\n"
+            + "if(m)return parseInt(m[1],10);\n"
+            + "m=s.match(/第([零〇一二三四五六七八九十百千两]+)[集话回期]/);\n"
+            + "return m?cnEpNum(m[1]):-1;}\n"
+            + "/* 线名含自动/手动/首推等状态词是真线名,不因词表拒绝;仅泛名/设置名整名拒绝 */\n"
+            + "function stripStatus(t){var s=String(t||'').replace(/^[\\s●•·▪▶►]+/,'').trim();\n"
+            + "var m=s.match(/^(.+?)\\s*(当前|待确认|自动|手动)$/);if(!m)return null;\n"
+            + "if(/^(选集|剧集|线路|官方线路|普通线路|换源|选线|设置|清晰度|画质|倍速|音量|亮度|字幕|弹幕|自动|手动|当前|待确认|首推|推荐|精选|热门|广告|推广|自动播放|自动切换|智能切换)$/.test(m[1].trim()))return null;\n"
+            + "return{name:m[1].trim(),st:m[2]};}\n"
+            + "function settingLikeNm(nm){var s=String(nm||'').replace(/[\\s\\-—–·|/]/g,'');\n"
+            + "if(/^(?:\\d{3,4}P|4K|2K|8K)?(?:高清|超清|标清|流畅|原画|蓝光|智能|自动|HDR|杜比|臻彩)*(?:画质|清晰度)?$/i.test(s)\n"
+            + "&&/(?:高清|超清|标清|原画|蓝光|画质|清晰度|^\\d{3,4}P$|^[248]K$)/i.test(s))return true;\n"
+            + "if(/^(?:中文|英文|日文|韩文|繁体|简体|繁简|简繁|双语|内嵌|外挂|无|关闭|开启|中|英|日|韩|双)*字幕$/.test(s))return true;\n"
+            + "if(/^(?:中|英|日|韩|双|无)字$/.test(s))return true;\n"
+            + "if(/^(?:中文|英文|国语|粤语|普通话|英语|日语|韩语|原声|双语|多声道|5\\.1|7\\.1)*(?:音轨|配音|声道)$/.test(s))return true;\n"
+            + "if(/^\\d+(?:\\.\\d+)?(?:x|倍|倍速)$/i.test(s))return true;\n"
+            + "return false;}\n"
+            + "var visMemo=[];\n"
+            + "function visStyle(el){for(var mi=0;mi<visMemo.length;mi++)if(visMemo[mi].el===el)return visMemo[mi].vis;\n"
+            + "var vis=true;try{var n=el;while(n&&n!==document.body){if(n.hidden){vis=false;break;}\n"
+            + "if(n.getAttribute&&n.getAttribute('aria-hidden')==='true'){vis=false;break;}\n"
+            + "if(typeof getComputedStyle==='function'){var cs=getComputedStyle(n);\n"
+            + "if(cs&&(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse')){vis=false;break;}}\n"
+            + "n=n.parentElement;}}catch(e){vis=true;}\n"
+            + "visMemo.push({el:el,vis:vis});return vis;}\n"
+            + "function deepest(el,t){if(el.children)for(var i=0;i<el.children.length;i++)if(tx(el.children[i])===t)return false;return true;}\n"
+            + "function findCards(){var els=document.querySelectorAll('button,a,[role=\"button\"],li,div,span,p,label');var out=[];\n"
+            + "for(var i=0;i<els.length&&i<6000;i++){var t=tx(els[i]);if(!t||t.length>36)continue;\n"
+            + "var ss=stripStatus(t);if(!ss||ss.name!==ln)continue;\n"
+            + "if(ss.st!=='当前'&&ss.st!=='待确认')continue;\n"
+            + "if(!deepest(els[i],t))continue;out.push({el:els[i],st:ss.st,vis:visStyle(els[i])});}\n"
+            + "return out.filter(function(c){for(var j=0;j<out.length;j++)\n"
+            + "if(out[j]!==c&&c.el.contains&&c.el.contains(out[j].el))return false;return true;});}\n"
+            + "var pillEl=null;\n"
+            + "function pillCur(){pillEl=null;var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li,p,label');\n"
+            + "var vnames={},anames={},vEl=null,aEl=null;\n"
+            + "for(var i=0;i<els.length&&i<5000;i++){var t=tx(els[i]);\n"
+            + "if(!t||t.length>36)continue;var ss=stripStatus(t);\n"
+            + "if(!ss||(ss.st!=='自动'&&ss.st!=='手动'))continue;\n"
+            + "if(!/^[●•·▪▶►]/.test(t)&&ss.name!==ln)continue;\n"
+            + "if(settingLikeNm(ss.name)&&ss.name!==ln)continue;\n"
+            + "if(!deepest(els[i],t))continue;\n"
+            + "anames[ss.name]=1;if(visStyle(els[i])){vnames[ss.name]=1;if(ss.name===ln&&!vEl)vEl=els[i];}\n"
+            + "else if(ss.name===ln&&!aEl)aEl=els[i];}\n"
+            + "if(vnames[ln]){pillEl=vEl;return true;}\n"
+            + "if(Object.keys(vnames).length)return false;\n"
+            + "pillEl=aEl;return !!anames[ln];}\n"
+            + "function findOpener(){var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li,p,label');\n"
+            + "var fb=null,fbVis=null,hid=null;\n"
+            + "for(var i=0;i<els.length&&i<5000;i++){var t=tx(els[i]);if(!t||t.length>36)continue;\n"
+            + "if(!deepest(els[i],t))continue;\n"
+            + "if(/^(换源|选线|切换线路|选择线路|线路切换|换线路|选源|切换源|源切换)$/.test(t)){\n"
+            + "if(visStyle(els[i]))return els[i];if(!hid)hid=els[i];continue;}\n"
+            + "if(/^[●•·▪▶►]/.test(t)){var ss=stripStatus(t);\n"
+            + "if(ss&&(ss.st==='自动'||ss.st==='手动')&&!settingLikeNm(ss.name)){\n"
+            + "if(visStyle(els[i])){if(!fbVis)fbVis=els[i];}else if(!fb)fb=els[i];}}}\n"
+            + "return fbVis||hid||fb;}\n"
+            + "/* 集网格绑线身份(P1):多组同形时须有证据区分——与目标线卡同面板(共同祖先含线卡\n"
+            + "   且不含 video 的抽屉面板)优先,其次集数与探针表目标线集数唯一吻合;证据不能\n"
+            + "   区分宁等/重开抽屉不猜(抽屉11集+页面23集按组长选会点页面旧线)。\n"
+            + "   集数超探针表目标线最大集号的网格不是目标线网格(负证据排除)。\n"
+            + "   隐藏兜底:仅同面板隐藏组、且全页无其他同类集网格面板、集数吻合(已知时)才点;\n"
+            + "   唯一隐藏旧线网格(不在目标面板)不点。非数字集名(正片/上集/剧场版等)按整名匹配。 */\n"
+            + "var epAmbiguous=false,epVisGrid=false,epHiddenPanel=false,epPanelLatch=(window.__museDrwPanelLatch===((typeof location!=='undefined'?location.href:'')+'|'+ln+'|'+en)&&Date.now()-(window.__museDrwPanelLatchAt||0)<120000);\n"
+            + "function badgeStrip(s){var p='';while(p!==s){p=s;s=s.replace(/(?:最新|新|预告|NEW|HOT|VIP|HD|更新|\\d{1,3}分钟|\\d{1,2}:\\d{2}(?::\\d{2})?|[·•\\[\\]【】|:：])$/i,'');}return s;}\n"
+            + "function findEp(allowHidden,anchors){epAmbiguous=false;epVisGrid=false;epHiddenPanel=false;var panelOther=false;var want=wantNum(en);var wantTx=badgeStrip(clean(en));\n"
+            + "var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li');var cands=[];\n"
+            + "for(var i=0;i<els.length&&i<6000;i++){var t=tx(els[i]);if(!t||t.length>24)continue;\n"
+            + "var n=epNum(t);var isW=(want>=0&&n===want)||badgeStrip(clean(t))===wantTx;\n"
+            + "if(n<0&&!isW){if(want>=0)continue;\n"
+            + "if(!/^(上|下|中|前|后)(集|篇|部)?$|^(正片|剧场版|电影版|特典|SP|OVA|OAD|番外|花絮|预告|先导|终章|完结|大结局)/i.test(clean(t)))continue;}\n"
+            + "if(els[i].children&&els[i].children.length&&els[i].tagName!=='BUTTON'&&els[i].tagName!=='A')continue;\n"
+            + "cands.push({el:els[i],n:n,key:n>=0?'n'+n:'t'+badgeStrip(clean(t)),want:isW,par:els[i].parentElement,vis:visStyle(els[i])});}\n"
+            + "if(cands.length<=1200){var kept=[];\n"
+            + "for(var ci2=0;ci2<cands.length;ci2++){var inner=false;\n"
+            + "for(var cj2=0;cj2<cands.length;cj2++)if(ci2!==cj2&&cands[cj2].key===cands[ci2].key\n"
+            + "&&(cands[cj2].el.tagName==='BUTTON'||cands[cj2].el.tagName==='A')\n"
+            + "&&cands[cj2].el.contains&&cands[cj2].el.contains(cands[ci2].el))inner=true;\n"
+            + "if(!inner)kept.push(cands[ci2]);}\n"
+            + "cands=kept;}\n"
+            + "var parCnt=[];\n"
+            + "for(var j0=0;j0<cands.length;j0++){var pc=null;\n"
+            + "for(var k0=0;k0<parCnt.length;k0++)if(parCnt[k0].par===cands[j0].par)pc=parCnt[k0];\n"
+            + "if(!pc){pc={par:cands[j0].par,c:0};parCnt.push(pc);}pc.c++;cands[j0].pc=pc;}\n"
+            + "var groups=[];\n"
+            + "function regG(par,c){if(!par)return;var g=null;\n"
+            + "for(var k=0;k<groups.length;k++)if(groups[k].par===par)g=groups[k];\n"
+            + "if(!g){g={par:par,items:[]};groups.push(g);}\n"
+            + "for(var q=0;q<g.items.length;q++)if(g.items[q].key===c.key)return;g.items.push(c);}\n"
+            + "for(var j=0;j<cands.length;j++){regG(cands[j].par,cands[j]);\n"
+            + "if(cands[j].pc.c===1&&cands[j].par&&cands[j].par.parentElement)\n"
+            + "regG(cands[j].par.parentElement,cands[j]);}\n"
+            + "function panelBound(par){if(!anchors||!anchors.length)return false;var a=par;\n"
+            + "for(var d=0;d<7&&a&&a!==document.body;d++){var hasA=false;\n"
+            + "for(var ai=0;ai<anchors.length;ai++)if(anchors[ai]&&(a===anchors[ai]||(a.contains&&a.contains(anchors[ai]))))hasA=true;\n"
+            + "if(hasA){var hasV=false;try{hasV=!!(a.querySelector&&a.querySelector('video'));}catch(e){}\n"
+            + "if(!hasV)return true;}\n"
+            + "a=a.parentElement;}\n"
+            + "return false;}\n"
+            + "var quals=[],otherPanels=0;\n"
+            + "for(var gi=0;gi<groups.length;gi++){var it=groups[gi].items;if(it.length<2)continue;\n"
+            + "var seen={},dup=false,wantEl=null,wantVis=false,visCnt=0,maxN=-1,wantCnt=0;\n"
+            + "for(var q=0;q<it.length;q++){if(seen[it[q].key]){dup=true;break;}seen[it[q].key]=1;\n"
+            + "if(it[q].want){wantCnt++;wantEl=it[q].el;if(it[q].vis)wantVis=true;}\n"
+            + "if(it[q].vis)visCnt++;if(it[q].n>maxN)maxN=it[q].n;}\n"
+            + "if(dup||wantCnt>1)continue;\n"
+            + "if(visCnt>=2&&!(em>0&&maxN>em)&&wantEl)epVisGrid=true;\n"
+            + "if(!wantEl){otherPanels++;if(panelBound(groups[gi].par)){panelOther=true;epHiddenPanel=true;epPanelLatch=true;try{window.__museDrwPanelLatch=(typeof location!=='undefined'?location.href:'')+'|'+ln+'|'+en;window.__museDrwPanelLatchAt=Date.now();}catch(e){}}continue;}\n"
+            + "quals.push({par:groups[gi].par,cnt:it.length,maxN:maxN,wantEl:wantEl,wantVis:wantVis,\n"
+            + "visCnt:visCnt,panel:panelBound(groups[gi].par),neg:em>0&&maxN>em,\n"
+            + "cntMatch:ec>0&&it.length===ec});}\n"
+            + "var ded=[];\n"
+            + "for(var qi=0;qi<quals.length;qi++){var dq=null;\n"
+            + "for(var di=0;di<ded.length;di++)if(ded[di].wantEl===quals[qi].wantEl)dq=ded[di];\n"
+            + "if(!dq){ded.push(quals[qi]);continue;}\n"
+            + "dq.panel=dq.panel||quals[qi].panel;dq.cntMatch=dq.cntMatch||quals[qi].cntMatch;\n"
+            + "dq.wantVis=dq.wantVis||quals[qi].wantVis;dq.neg=dq.neg&&quals[qi].neg;\n"
+            + "if(quals[qi].visCnt>dq.visCnt)dq.visCnt=quals[qi].visCnt;}\n"
+            + "var live=[];for(var li=0;li<ded.length;li++)if(!ded[li].neg)live.push(ded[li]);\n"
+            + "var panelG=[];for(var pi=0;pi<live.length;pi++)if(live[pi].panel)panelG.push(live[pi]);\n"
+            + "if(panelG.length===1&&panelG[0].wantVis)return panelG[0].wantEl;\n"
+            + "if(panelG.length>1){epAmbiguous=true;return null;}\n"
+            + "if(panelG.length===1&&!panelG[0].wantVis)epHiddenPanel=true;\n"
+            + "if(panelG.length===1){\n"
+            + "if(otherPanels===0&&ded.length===1&&(ec===0||panelG[0].cntMatch)){\n"
+            + "if(allowHidden)return panelG[0].wantEl;\n"
+            + "return null;}\n"
+            + "epAmbiguous=true;return null;}\n"
+            + "var visG=[];for(var vi=0;vi<live.length;vi++)if(live[vi].wantVis)visG.push(live[vi]);\n"
+            + "if((panelOther||epPanelLatch)&&visG.length){epAmbiguous=true;return null;}\n"
+            + "if(visG.length===1){\n"
+            + "if(ec>0&&!visG[0].cntMatch){for(var hi=0;hi<live.length;hi++)\n"
+            + "if(!live[hi].wantVis&&live[hi].cntMatch){epAmbiguous=true;return null;}}\n"
+            + "return visG[0].wantEl;}\n"
+            + "if(visG.length>1){var cm=[];\n"
+            + "for(var ci=0;ci<visG.length;ci++)if(visG[ci].cntMatch)cm.push(visG[ci]);\n"
+            + "if(cm.length===1)return cm[0].wantEl;\n"
+            + "epAmbiguous=true;return null;}\n"
+            + "if(ded.length&&!live.length)epAmbiguous=true;\n"
+            + "return null;}\n"
+            + "var stage='init',lineClicks=0,opens=0,stall=0,lastSig='',epStall=0,epOpens=0;\n"
+            + "/* 121r 纠正定位:播不了=浏览器没切成。首点 plain click;状态未变重试/二次调用时\n"
+            + "   补 pointer/mouse 事件序(站方绑 pointerdown/touch 类 handler 时 plain click 被吞),\n"
+            + "   首点不富点防双 toggle。 */\n"
+            + "var tryKey=ln+'|'+en;\n"
+            + "if(window.__museDrwTryKey!==tryKey||Date.now()-(window.__museDrwTryAt||0)>60000){window.__museDrwTryKey=tryKey;window.__museDrwTryN=0;}\n"
+            + "window.__museDrwTryAt=Date.now();\n"
+            + "window.__museDrwTryN=(window.__museDrwTryN||0)+1;\n"
+            + "function clickEl(el,rich){if(rich){try{var r=el.getBoundingClientRect?el.getBoundingClientRect():null;\n"
+            + "var cx=r?r.left+r.width/2:0,cy=r?r.top+r.height/2:0;\n"
+            + "var types=['pointerdown','mousedown','pointerup','mouseup'];\n"
+            + "for(var ti=0;ti<types.length;ti++){try{var Ev=(types[ti].indexOf('pointer')===0&&typeof PointerEvent==='function')?PointerEvent:MouseEvent;\n"
+            + "el.dispatchEvent(new Ev(types[ti],{bubbles:true,cancelable:true,clientX:cx,clientY:cy,button:0}));}catch(e){}}}catch(e){}}\n"
+            + "el.click();}\n"
+            + "function richNow(localN){return window.__museDrwTryN>=2||localN>=2;}\n"
+            + "function diag(st){var d=st+'|stage='+stage+'|lc='+lineClicks+'|op='+opens+'|ts='+Date.now();try{window.__musePnlClickState=d;}catch(e){}return d;}\n"
+            + "var done=false,lineClicked=false,opened=false;\n"
+            + "function doEp(b){if(done||!b)return false;done=true;stage='ep';var cts=Date.now();\n"
+            + "try{window.__museMfClickAt=cts;}catch(e){}\n"
+            + "try{clickEl(b,richNow(1));try{window.__museDrwPanelLatch='';}catch(e){}try{window.__musePnlClickState='clicked|ts='+cts;}catch(e){}return true;}\n"
+            + "catch(e){done=false;return false;}}\n"
+            + "function clickLine(c){if(lineClicked||lineClicks>=3)return;lineClicked=true;lineClicks++;stage='line';\n"
+            + "try{window.__museMfClickAt=Date.now();}catch(e){}\n"
+            + "try{clickEl(c.el,richNow(lineClicks));}catch(e){}}\n"
+            + "function clickOpener(op){if(!op||opens>=3)return false;opened=true;opens++;stage='open';\n"
+            + "try{op.click();}catch(e){}return true;}\n"
+            + "/* 121 集钮阶段:可见网格优先;缺失 6 轮后隐藏唯一组兜底;仍无 9 轮重开抽屉一次再等 */\n"
+            + "/* 可见状态优先:可见待确认>药丸/可见当前点集>隐藏当前点集;可见当前+可见\n"
+            + "   待确认同名=切换中歧义宁等;仅隐藏待确认先开抽屉,开后仍隐藏才兜底点卡 */\n"
+            + "/* 121r 选集抽屉 opener:120/121 只开换源抽屉,从不开选集抽屉;集网格关着\n"
+            + "   (display:none/未渲染)时 findEp 永远等不到,浏览器不切集=壳播不了。\n"
+            + "   opener 全类:播放器框当前集药丸(第N集›,近 video 且不在集网格内)优先,\n"
+            + "   其次选集/剧集钮、aria/title 选集。已展开(aria-expanded=true)不点防 toggle 关。 */\n"
+            + "var epTried=[];\n"
+            + "function findEpOpener(){var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li,p,label');\n"
+            + "var best=null,bestScore=-10000;\n"
+            + "for(var i=0;i<els.length&&i<5000;i++){var el=els[i];var t=tx(el);if(t.length>24)continue;\n"
+            + "var deep=false;try{if(el.children)for(var dc=0;dc<el.children.length;dc++)if(tx(el.children[dc])===t)deep=true;}catch(e){}\n"
+            + "if(deep)continue;\n"
+            + "if(!visStyle(el))continue;\n"
+            + "try{if(el.getAttribute&&(el.getAttribute('aria-expanded')==='true'||el.getAttribute('aria-selected')==='true'))continue;}catch(e){}\n"
+            + "var ct=clean(t);var score=-1;\n"
+            + "var core=ct.replace(/[☰▼▾▽›»⌄∨+\\[\\]【】:：·•|…⇓↓▸▶]/g,'')\n"
+            + ".replace(/^(打开|展开|查看全部|查看|更多|全部)+/,'')\n"
+            + ".replace(/(选集|剧集)(列表|目录)$/,'$1')\n"
+            + ".replace(/([（(]共?\\d{1,4}集?[）)]|共\\d{1,4}集|\\d{1,4}集|\\d{1,4})$/,'')\n"
+            + ".replace(/(选集|剧集)(列表|目录)$/,'$1');\n"
+            + "if(/^(选集|剧集|集数|episodes?|episodelist|线路[/]?选集|选集[/]?线路)$/i.test(core))score=50;\n"
+            + "else if(core==='目录')score=35;\n"
+            + "else if(/^(当前|更新至)?(第\\d{1,4}([/]\\d{1,4})?[集话回期]|\\d{1,4}[/]\\d{1,4}集?|\\d{1,4}集|EP\\d{1,4}|E\\d{1,4}|\\d{2,4})[>›»⌄∨▼▾▽☰v]?$/i.test(ct)){\n"
+            + "var par=el.parentElement,sibEp=0;\n"
+            + "if(par&&par.children)for(var si=0;si<par.children.length;si++)if(epNum(tx(par.children[si]))>=0)sibEp++;\n"
+            + "if(sibEp>=2)continue;\n"
+            + "var inGrid=false,ga=el.parentElement;\n"
+            + "for(var gd=0;gd<4&&ga&&ga!==document.body;gd++){\n"
+            + "var gHasV=false;try{gHasV=!!(ga.querySelector&&ga.querySelector('video'));}catch(e){}\n"
+            + "if(!gHasV){var gEls=[];try{gEls=ga.querySelectorAll('button,a,div,span,li');}catch(e){}\n"
+            + "var gEp=0;for(var gi2=0;gi2<gEls.length&&gi2<200;gi2++){var gt=tx(gEls[gi2]);\n"
+            + "if(gt&&gt.length<=14&&epNum(gt)>=0&&!(gEls[gi2].children&&gEls[gi2].children.length&&gEls[gi2].tagName!=='BUTTON'&&gEls[gi2].tagName!=='A'))gEp++;}\n"
+            + "if(gEp>=3)inGrid=true;}\n"
+            + "ga=ga.parentElement;}\n"
+            + "if(inGrid)continue;\n"
+            + "var d=0,n=el,pb=99;while(n&&d<8&&n!==document.body){if(n.querySelector&&n.querySelector('video')){pb=d;break;}n=n.parentElement;d++;}\n"
+            + "if(pb>6)continue;\n"
+            + "var hasArrow=/[>›»⌄∨▼▾▽☰]$/.test(ct),hasPop=false;\n"
+            + "try{hasPop=!!(el.getAttribute&&(el.getAttribute('aria-haspopup')||el.getAttribute('aria-expanded')));}catch(e){}\n"
+            + "var pillNum=ct.match(/^(\\d{2,4})[>›»⌄∨▼▾▽☰]$/);\n"
+            + "if(pillNum&&em>0&&parseInt(pillNum[1],10)>em)continue;\n"
+            + "score=(hasArrow||hasPop)?90-pb*5:30;\n"
+            + "var href='';try{href=(el.getAttribute&&el.getAttribute('href'))||'';}catch(e){}\n"
+            + "if(href&&href.charAt(0)!=='#'&&href.indexOf('javascript:')!==0)score=30;}\n"
+            + "else{var al='';try{al=((el.getAttribute&&el.getAttribute('aria-label'))||'')+' '+((el.getAttribute&&el.getAttribute('title'))||'');}catch(e){}\n"
+            + "var acore=al.replace(/\\s+/g,'').replace(/[☰▼▾▽›»⌄∨+\\[\\]【】:：·•|]/g,'')\n"
+            + ".replace(/^(打开|展开|查看全部|查看|更多|全部)+/,'').replace(/(列表|目录|按钮)$/,'')\n"
+            + ".replace(/([,，]共?\\d{1,4}集?|[（(]共?\\d{1,4}集?[）)]|共\\d{1,4}集|\\d{1,4}集|\\d{1,4})$/,'');\n"
+            + "if(/^(选集|剧集|episodes?|episodelist)$/i.test(acore))score=40;else continue;}\n"
+            + "if(el.tagName==='BUTTON'||(el.getAttribute&&el.getAttribute('role')==='button'))score+=5;\n"
+            + "var href2='';try{href2=(el.getAttribute&&el.getAttribute('href'))||'';}catch(e){}\n"
+            + "if(el.tagName==='A'&&href2&&href2.charAt(0)!=='#'&&href2.indexOf('javascript:')!==0)score-=20;\n"
+            + "var tried=false;for(var ti2=0;ti2<epTried.length;ti2++)if(epTried[ti2]===el)tried=true;\n"
+            + "if(tried)score-=1000;\n"
+            + "if(score>bestScore){bestScore=score;best=el;}}\n"
+            + "return best;}\n"
+            + "function clickEpOpener(){if(epOpens>=3)return false;var op=findEpOpener();if(!op)return false;\n"
+            + "epOpens++;epTried.push(op);stage='ep-open';try{op.click();}catch(e){}return true;}\n"
+            + "function tryEp(allowReopen,anchors){var b=findEp(false,anchors);if(b)return doEp(b)?diag('clicked'):diag('error');\n"
+            + "epStall++;\n"
+            + "if((epStall===3||epStall===9||epStall===18)&&(!epVisGrid||epHiddenPanel)&&clickEpOpener())return null;\n"
+            + "if(epAmbiguous){stage='ep-ambig';\n"
+            + "if(allowReopen&&epStall>=6&&opens<3){var opA=findOpener();if(opA){epStall=0;clickOpener(opA);stage='ep-reopen';return null;}}\n"
+            + "return null;}\n"
+            + "if(epStall>=6){var hb=findEp(true,anchors);if(hb){stage='ep-hidden';return doEp(hb)?diag('clicked-hidden'):diag('error');}\n"
+            + "if(epAmbiguous){stage='ep-ambig';\n"
+            + "if(allowReopen&&opens<3){var opB=findOpener();if(opB){epStall=0;clickOpener(opB);stage='ep-reopen';return null;}}\n"
+            + "return null;}}\n"
+            + "if(epStall>=9&&allowReopen&&opens<3){var op=findOpener();if(op){epStall=0;clickOpener(op);stage='ep-reopen';return null;}}\n"
+            + "stage='ep-wait';return null;}\n"
+            + "function tryOnce(){visMemo=[];var cards=findCards();\n"
+            + "var vcur=null,vpend=null,hcur=null,hpend=null;\n"
+            + "for(var i=0;i<cards.length;i++){var c=cards[i];\n"
+            + "if(c.vis&&c.st==='当前'&&!vcur)vcur=c;\n"
+            + "else if(c.vis&&c.st==='待确认'&&!vpend)vpend=c;\n"
+            + "else if(!c.vis&&c.st==='当前'&&!hcur)hcur=c;\n"
+            + "else if(!c.vis&&c.st==='待确认'&&!hpend)hpend=c;}\n"
+            + "var pill=pillCur();\n"
+            + "var anchors=[];if(vcur)anchors.push(vcur.el);if(hcur)anchors.push(hcur.el);\n"
+            + "if(pill&&pillEl)anchors.push(pillEl);\n"
+            + "if(!vpend&&!hpend)lineClicked=false;\n"
+            + "if(vcur||vpend)opened=false;\n"
+            + "var sig=[vcur?1:0,vpend?1:0,hcur?1:0,hpend?1:0,pill?1:0,lineClicked?1:0,opened?1:0].join('');\n"
+            + "if(sig===lastSig)stall++;else{stall=0;lastSig=sig;}\n"
+            + "/* 121 状态未变隔轮重点:点线/开抽屉被吞时 8 轮(2.4s)后重置一次性标志再点,各上限 3 次 */\n"
+            + "if(stall>=8){\n"
+            + "if(vpend&&lineClicked&&lineClicks<3){lineClicked=false;stall=0;lastSig='';stage='line-retry';}\n"
+            + "else if(!vcur&&!vpend&&!pill&&opened&&opens<3){opened=false;stall=0;lastSig='';stage='open-retry';}}\n"
+            + "if(window.__museDrwForceLine&&Date.now()-window.__museDrwForceLine<15000&&!lineClicked){if(vcur&&vpend)return null;if(vcur){window.__museDrwForceLine=0;clickLine(vcur);return null;}if(!opened){var fop=findOpener();if(fop){clickOpener(fop);return null;}}if(hcur){window.__museDrwForceLine=0;clickLine(hcur);return null;}window.__museDrwForceLine=0;}\n"
+            + "if(vcur&&vpend){if(stall>=10&&lineClicks<3){lineClicked=false;clickLine(vpend);stage='line-confirm';}return null;}\n"
+            + "if(vpend){clickLine(vpend);return null;}\n"
+            + "if(vcur||pill)return tryEp(!vcur,anchors);\n"
+            + "if(hcur&&!hpend)return tryEp(true,anchors);\n"
+            + "if(!opened){var op2=findOpener();if(op2){clickOpener(op2);return null;}}\n"
+            + "if(hpend&&!hcur){clickLine(hpend);return null;}\n"
+            + "if(cards.length)return null;\n"
+            + "return 'not-found';}\n"
+            + "var r0=tryOnce();if(r0&&r0!=='not-found')return r0;\n"
+            + "var tries=0,nf=0;var iv=setInterval(function(){if(gen!==window.__musePnlGen){clearInterval(iv);return;}\n"
+            + "tries++;var r=tryOnce();\n"
+            + "if(r&&r!=='not-found'){clearInterval(iv);return;}\n"
+            + "if(r==='not-found'){nf++;if(nf>10){clearInterval(iv);diag('not-found');return;}}else nf=0;\n"
+            + "if(tries>40){clearInterval(iv);diag('timeout');}},300);\n"
+            + "return diag('pending');}catch(e){try{window.__musePnlClickState='error|ts='+Date.now();}catch(e2){}return 'error';}})()";
     }
 
     private static String museBtnClickJs(String name) {
-        String esc = name.replace("\\", "\\\\").replace("'", "\\'");
+        String esc = name.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r");
         return "(function(){try{if(window.__museResolveMute){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{if(!window.__museMuteOrig)window.__museMuteOrig=new WeakMap();if(!window.__museMuteOrig.has(vs[i]))window.__museMuteOrig.set(vs[i],{m:vs[i].muted,v:vs[i].volume});vs[i].muted=true;vs[i].volume=0;}catch(e){}}}"
                 + "var target='" + esc + "';function strip(t){var s=(t||'').trim();var re=/\\s*(?:最新|新|NEW|HOT|预告|VIP)\\s*$/i;var p=s;while(p&&re.test(p)){p=p.replace(re,'').trim();}return p;}"
                 + "function norm(t){return strip((t||'').replace(/\\s+/g,''));}function vis(el){try{return !!(el.getClientRects&&el.getClientRects().length);}catch(e){return false;}}"
@@ -8365,7 +8725,7 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
         String[] nidParts = museNidParts(episodeId);
         String[] pnlParts = musePnlParts(episodeId);
         String[] drwParts = museDrwParts(episodeId);
-        String js = drwParts != null ? museDrwClickJs(drwParts[0], drwParts[1])
+        String js = drwParts != null ? drwClickJs(drwParts[0], drwParts[1])
                 : pnlParts != null ? musePnlClickJs(pnlParts[0], pnlParts[1])
                 : nidParts != null && nidParts[1].matches("\\d{1,4}") ? museBareClickJs(Integer.parseInt(nidParts[1])).replace("'clicked'", "'ok'").replace("'not-found'", "'missing'").replace("'error'", "'err'")
                 : nidParts != null ? museNidClickJs(nidParts[0], nidParts[1]).replace("'clicked'", "'ok'").replace("'not-found'", "'missing'").replace("'error'", "'err'")
@@ -8505,17 +8865,19 @@ public class WebPlayActivity extends BaseActivity implements EpisodeAdapter.OnCl
             if (SystemClock.uptimeMillis() < cap)
                 mBrowserClickDeadline = Math.min(cap, Math.max(mBrowserClickDeadline, SystemClock.uptimeMillis() + 60000));
         });
-        if (!mResolveRetried && SystemClock.uptimeMillis() - mBrowserClickStartAt > 10000
-                && mResolveClickDiag.startsWith("clicked") && !manifestReady() && mBrowserClickCandidate.isEmpty()
+        if (!mResolveRetried && ((SystemClock.uptimeMillis() - mBrowserClickStartAt > 10000
+                && mResolveClickDiag.startsWith("clicked"))
+                || mResolveClickDiag.startsWith("timeout") || mResolveClickDiag.startsWith("not-found")) && !manifestReady() && mBrowserClickCandidate.isEmpty()
                 && System.currentTimeMillis() - mPageStateAt < 3000
                 && mPageStateDiag.contains("verify=0") && mPageStateDiag.contains("busy=|")) {
             String[] rpp = musePnlParts(mBrowserClickEpId);
             String[] rdrw = museDrwParts(mBrowserClickEpId);
             if (rdrw != null) {
                 mResolveRetried = true;
+                mBrowserClickDeadline = Math.max(mBrowserClickDeadline, SystemClock.uptimeMillis() + 12000);
                 logResolveDiag("retry-click", -9);
                 try {
-                    mBinding.web.evaluateJavascript("window.__museResolveMute=" + (mActivityResumed ? 0 : 1) + ";" + museDrwClickJs(rdrw[0], rdrw[1]), v -> {
+                    mBinding.web.evaluateJavascript("window.__museResolveMute=" + (mActivityResumed ? 0 : 1) + ";" + drwClickJs(rdrw[0], rdrw[1]), v -> {
                         if (seq != mBrowserClickSeq || mBrowserClickCallback == null || v == null) return;
                         String r = v.replace("\"", "");
                         if (r.startsWith("clicked")) mResolveClickDiag = r;
